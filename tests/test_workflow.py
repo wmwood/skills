@@ -1541,6 +1541,25 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         self.assertTrue((self.repo / "tracked.txt").exists())
         self.assertTrue((self.path / "state.json").exists())
 
+    def test_closeout_plan_rejects_missing_legacy_recovery_ref(self):
+        self.finish()
+        self.merge_feature(self.publish_feature())
+        approved = self.cleanup_approval(["task-first", "feature"])
+        self.invoke("cleanup_apply", authorized=approved)
+
+        # Earlier helpers recorded the commit only in the approved inventory.
+        state = self.read()
+        state["lifecycle"] = "closed"
+        head = state["resources"]["feature"].pop("recovery_head")
+        workflow.atomic_json(self.path / "state.json", state)
+        ref = "refs/feature-workflow/sample/feature"
+        self.git(self.repo, "update-ref", "-d", ref, head)
+
+        with self.assertRaisesRegex(ValueError, "Recovery ref is missing: " + ref):
+            self.invoke("cleanup_plan", closeout=True)
+        self.assertEqual(self.read(), state)
+        self.assertEqual(list((self.path / "reports").glob("cleanup-inventory-*.json")), [])
+
     def test_legacy_closed_feature_can_retire_refs_and_resume_after_git_deletion(self):
         self.finish()
         incremental = self.cleanup_approval(["task-first"])

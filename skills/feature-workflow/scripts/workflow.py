@@ -984,12 +984,12 @@ class Workspace:
             legacy = {name for name, resource in resources.items()
                       if resource["kind"] == "worktree" and resource["status"] == "removed" and
                       not resource.get("recovery_head")}
-            worktree_heads.update(self.legacy_recovery_heads(legacy))
+            legacy_heads = self.legacy_recovery_heads(legacy)
             for name, resource in sorted(resources.items()):
                 if resource["kind"] != "worktree" or resource.get("recovery_retired"):
                     continue
-                head = worktree_heads.get(name) or resource["recovery_head"]
-                if name in legacy:
+                head = worktree_heads.get(name) or legacy_heads.get(name) or resource["recovery_head"]
+                if name in legacy_heads:
                     resource["recovery_head"] = head
                 recovery_id = "recovery:" + name
                 snapshot = dict(resource_id=recovery_id, kind="recovery_ref", worktree_id=name,
@@ -998,8 +998,8 @@ class Workspace:
                 old_snapshot, item = unfinished.get(recovery_id, (None, None))
                 current = self.cleanup_ref_head(snapshot["ref"])
                 may_be_missing = name in worktree_heads or (item and item["status"] == "removing")
-                require(current == head or (current is None and may_be_missing),
-                        "Recovery ref is missing or changed: " + snapshot["ref"])
+                require(current is not None or may_be_missing, "Recovery ref is missing: " + snapshot["ref"])
+                require(current is None or current == head, "Recovery ref changed: " + snapshot["ref"])
                 if item:
                     require(snapshot == old_snapshot, "Recovery inventory changed for " + name)
                 inventory.append(snapshot)
