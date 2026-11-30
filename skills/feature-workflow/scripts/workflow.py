@@ -928,9 +928,16 @@ class Workspace:
         r["head"] = head
         return r
 
-    def cleanup_plan(self, resource_ids, replaces_inventory_sha256=None):
+    def cleanup_plan(self, resource_ids=None, replaces_inventory_sha256=None, closeout=False):
         self.only("orchestrator")
-        require(resource_ids and len(resource_ids) == len(set(resource_ids)), "Unique inventory required")
+        require(type(closeout) is bool, "Closeout must be a boolean")
+        if closeout:
+            require(resource_ids is None, "Closeout inventories all remaining resources")
+            self.verify_closeout_merge()
+            resource_ids = sorted(name for name, resource in self.state["resources"].items()
+                                  if resource["status"] != "removed")
+        else:
+            require(resource_ids and len(resource_ids) == len(set(resource_ids)), "Unique inventory required")
         previous = self.state.get("cleanup")
         unfinished = {item["resource_id"]: (snapshot, item)
                       for snapshot, item in zip(previous["inventory"], previous["items"])
@@ -970,7 +977,37 @@ class Workspace:
             else:
                 inventory.append(dict(resource_id=resource_id, **self.inspect_resource(resource)))
             items.append(dict(resource_id=resource_id, status="pending"))
-        require(all(item["status"] != "removing" or name in resource_ids for name, (_, item) in unfinished.items()),
+        if closeout:
+            worktree_heads = {snapshot["resource_id"]: snapshot["head"]
+                              for snapshot in inventory if snapshot["kind"] == "worktree"}
+            resources = self.state["resources"]
+            legacy = {name for name, resource in resources.items()
+                      if resource["kind"] == "worktree" and resource["status"] == "removed" and
+                      not resource.get("recovery_head")}
+            worktree_heads.update(self.legacy_recovery_heads(legacy))
+            for name, resource in sorted(resources.items()):
+                if resource["kind"] != "worktree" or resource.get("recovery_retired"):
+                    continue
+                head = worktree_heads.get(name) or resource["recovery_head"]
+                if name in legacy:
+                    resource["recovery_head"] = head
+                recovery_id = "recovery:" + name
+                snapshot = dict(resource_id=recovery_id, kind="recovery_ref", worktree_id=name,
+                                ref=self.recovery_ref(name), head=head,
+                                reachable_from_merge=self.closeout_ancestor(head, self.state["merge"]["commit"]))
+                old_snapshot, item = unfinished.get(recovery_id, (None, None))
+                current = self.cleanup_ref_head(snapshot["ref"])
+                may_be_missing = name in worktree_heads or (item and item["status"] == "removing")
+                require(current == head or (current is None and may_be_missing),
+                        "Recovery ref is missing or changed: " + snapshot["ref"])
+                if item:
+                    require(snapshot == old_snapshot, "Recovery inventory changed for " + name)
+                inventory.append(snapshot)
+                items.append(item or dict(resource_id=recovery_id, status="pending"))
+            require(inventory, "No registered resources or recovery refs left to remove")
+        inventory_ids = {entry["resource_id"] for entry in inventory}
+        require(all(item["status"] != "removing" or name in inventory_ids
+                    for name, (_, item) in unfinished.items()),
                 "Replacement must include every partially removed resource")
 
         token = self.inventory_digest(inventory)
@@ -980,7 +1017,54 @@ class Workspace:
             self.archive_cleanup_inventory(previous)
         self.state["cleanup"] = dict(inventory=inventory, inventory_sha256=token, items=items)
         self.state["cleanup_authorization"] = None
+        if closeout:
+            self.state["lifecycle"] = "cleanup_pending"
         return self.state["cleanup"]
+
+    def verify_closeout_merge(self):
+        merge = self.state["merge"]
+        require(merge and not self.state["integration"], "Closeout requires a verified PR merge")
+        require(self.closeout_ancestor(merge["commit"], merge["base"]),
+                "Recorded merge commit is no longer reachable from the recorded base")
+
+    def closeout_ancestor(self, commit, base):
+        result = subprocess.run(["git", "-C", self.state["repo"], "merge-base", "--is-ancestor", commit, base],
+                                capture_output=True, text=True, encoding="utf-8")
+        require(result.returncode in (0, 1), result.stderr.strip() or "Cannot verify commit ancestry")
+        return result.returncode == 0
+
+    def feature_recovery_refs(self):
+        prefix = "refs/feature-workflow/" + self.state["feature_id"] + "/"
+        return set(git(self.state["repo"], "for-each-ref", "--format=%(refname)", prefix).splitlines())
+
+    def legacy_recovery_heads(self, resource_ids):
+        """Recover exact OIDs from completed, approved schema-2 cleanup inventories."""
+        if not resource_ids:
+            return {}
+        evidence = [dict(plan=self.state["cleanup"], authorization=self.state["cleanup_authorization"])]
+        reports = self.cleanup_path(self.path / "reports")
+        for report in sorted(reports.glob("cleanup-inventory-*.json")):
+            evidence.append(json.loads(self.cleanup_path(report).read_text(encoding="utf-8")))
+
+        heads = {name: set() for name in sorted(resource_ids)}
+        for record in evidence:
+            plan, authorized = record["plan"], record["authorization"]
+            if not (plan and authorized and authorized.get("feature_id") == self.state["feature_id"] and
+                    authorized.get("inventory_sha256") == plan["inventory_sha256"] ==
+                    self.inventory_digest(plan["inventory"])):
+                continue
+            approval(authorized)
+            for snapshot, item in zip(plan["inventory"], plan["items"]):
+                name = snapshot["resource_id"]
+                if name not in heads or item["resource_id"] != name or item["status"] != "removed":
+                    continue
+                resource = self.state["resources"][name]
+                if (snapshot["kind"] == "worktree" and snapshot["path"] == resource["path"] and
+                        snapshot["branch"] == resource["branch"]):
+                    heads[name].add(snapshot["head"])
+        for name, recorded in heads.items():
+            require(len(recorded) == 1, "Missing or ambiguous recorded recovery commit for " + name)
+        return {name: recorded.pop() for name, recorded in heads.items()}
 
     def archive_cleanup_inventory(self, plan):
         archive = dict(plan=plan, authorization=self.state["cleanup_authorization"])
@@ -1399,13 +1483,17 @@ class Workspace:
                 self.inventory_digest(plan["inventory"]), "Exact inventory approval required")
         require([snapshot["resource_id"] for snapshot in plan["inventory"]] ==
                 [item["resource_id"] for item in plan["items"]], "Cleanup journal does not match inventory")
+        recovery_items = [(snapshot, item) for snapshot, item in zip(plan["inventory"], plan["items"])
+                          if snapshot["kind"] == "recovery_ref"]
+        if recovery_items:
+            self.verify_closeout_merge()
         self.state["cleanup_authorization"] = authorized
         atomic_json(self.path / "checkpoints" / ("cleanup-" + str(self.state["generation"]) + ".json"),
                     dict(plan=plan, authorized=authorized, actor=self.actor))
         if self.state["merge"]:
             self.state["lifecycle"] = "cleanup_pending"
         for snapshot, item in zip(plan["inventory"], plan["items"]):
-            if item["status"] == "removed":
+            if item["status"] == "removed" or snapshot["kind"] == "recovery_ref":
                 continue
             try:
                 resource = self.state["resources"][item["resource_id"]]
@@ -1436,34 +1524,90 @@ class Workspace:
             except (ValueError, OSError, KeyError, TypeError) as error:
                 item["error"] = str(error)
                 atomic_json(self.path / "state.json", self.state)
+        if recovery_items:
+            self.retire_recovery_refs(recovery_items)
         return self.cleanup_status()
+
+    def verify_removed_resource(self, resource):
+        if resource["kind"] in ("worktree", "directory"):
+            require(not os.path.lexists(resource["path"]), "Removed path reappeared; preserve new contents")
+            if resource["kind"] == "worktree":
+                ref = "refs/heads/" + resource["branch"]
+                require(self.cleanup_ref_head(ref) is None and not self.cleanup_branch_in_use(ref),
+                        "Removed branch reappeared or is checked out")
+        else:
+            ids = self.docker(resource["kind"], "ls", "--no-trunc", "--quiet", *
+                              (["--all"] if resource["kind"] == "container" else [])).splitlines()
+            require(resource["docker_id"] not in ids, "Removed Docker resource still present")
+
+    def retire_recovery_refs(self, recovery_items):
+        resources = self.state["resources"]
+        # None of the preservation refs may be released while another resource
+        # still needs the cleanup journal or can reappear under its old identity.
+        try:
+            for name, resource in resources.items():
+                require(resource["status"] == "removed", "Resource cleanup still pending: " + name)
+                self.verify_removed_resource(resource)
+        except (ValueError, OSError) as error:
+            for _, item in recovery_items:
+                if item["status"] != "removed":
+                    item["error"] = str(error)
+            return
+
+        for snapshot, item in recovery_items:
+            if item["status"] == "removed":
+                continue
+            try:
+                name = snapshot["worktree_id"]
+                resource = resources[name]
+                ref, head = snapshot["ref"], snapshot["head"]
+                require(resource["kind"] == "worktree" and resource.get("recovery_head") == head and
+                        ref == self.recovery_ref(name), "Recovery ref ownership or commit changed")
+                actual = self.cleanup_ref_head(ref)
+                require(actual == head or (actual is None and item["status"] == "removing"),
+                        "Recovery ref is missing or changed: " + ref)
+                if actual is not None:
+                    require(ref in self.feature_recovery_refs() and not self.cleanup_branch_in_use(ref),
+                            "Recovery ref spelling changed or ref is checked out: " + ref)
+                    item["status"] = "removing"
+                    atomic_json(self.path / "state.json", self.state)
+                    git(self.state["repo"], "update-ref", "--no-deref", "-d", ref, head)
+                    require(self.cleanup_ref_head(ref) is None, "Recovery ref reappeared: " + ref)
+                item.update(status="removed", error=None)
+                resource["recovery_retired"] = True
+                atomic_json(self.path / "state.json", self.state)
+            except (ValueError, OSError, KeyError) as error:
+                item["error"] = str(error)
+                atomic_json(self.path / "state.json", self.state)
 
     def cleanup_status(self):
         self.only("orchestrator")
         plan = self.state.get("cleanup") or {"items": []}
-        removed = [i for i, r in self.state["resources"].items() if r["status"] == "removed"]
-        blocked = [dict(i) for i in plan["items"] if i["status"] != "removed"]
+        resources = self.state["resources"]
+        removed = [name for name, resource in resources.items() if resource["status"] == "removed"]
+        blocked = [dict(item, recovery_ref=snapshot["ref"]) if snapshot["kind"] == "recovery_ref" else dict(item)
+                   for snapshot, item in zip(plan.get("inventory", []), plan["items"]) if item["status"] != "removed"]
+        retiring = {snapshot["worktree_id"] for snapshot, item in zip(plan.get("inventory", []), plan["items"])
+                    if snapshot["kind"] == "recovery_ref" and item["status"] == "removing"}
+        recovery_refs, retired_recovery_refs = [], []
         for resource_id in removed[:]:
-            r = self.state["resources"][resource_id]
+            resource = resources[resource_id]
             try:
-                if r["kind"] in ("worktree", "directory"):
-                    require(not os.path.lexists(r["path"]), "Removed path reappeared; preserve new contents")
-                    if r["kind"] == "worktree":
-                        ref = "refs/heads/" + r["branch"]
-                        check = subprocess.run(["git", "-C", self.state["repo"], "show-ref", "--verify", "--quiet", ref],
-                                               capture_output=True)
-                        require(check.returncode == 1, "Removed branch reappeared or cannot be checked")
-                        recovered = self.cleanup_ref_head(self.recovery_ref(resource_id))
-                        require(recovered and recovered == r.get("recovery_head", recovered),
-                                "Removed worktree recovery ref is missing or changed")
-                else:
-                    ids = self.docker(r["kind"], "ls", "--no-trunc", "--quiet", *
-                                      (["--all"] if r["kind"] == "container" else [])).splitlines()
-                    require(r["docker_id"] not in ids, "Removed Docker resource still present")
+                self.verify_removed_resource(resource)
+                if resource["kind"] == "worktree":
+                    ref = self.recovery_ref(resource_id)
+                    recovered = self.cleanup_ref_head(ref)
+                    if resource.get("recovery_retired"):
+                        require(recovered is None, "Retired recovery ref reappeared: " + ref)
+                        retired_recovery_refs.append(ref)
+                    elif recovered and recovered == resource.get("recovery_head", recovered):
+                        recovery_refs.append(ref)
+                    else:
+                        require(recovered is None and resource_id in retiring,
+                                "Removed worktree recovery ref is missing or changed: " + ref)
             except (ValueError, OSError) as error:
                 removed.remove(resource_id)
                 blocked.append(dict(resource_id=resource_id, status="verification_blocked", error=str(error)))
-        recovery_refs = [self.recovery_ref(i) for i in removed if self.state["resources"][i]["kind"] == "worktree"]
         for snapshot, item in zip(plan.get("inventory", []), plan["items"]):
             if snapshot["kind"] != "worktree" or item["status"] == "removed":
                 continue
@@ -1474,15 +1618,25 @@ class Workspace:
                     next(b for b in blocked if b["resource_id"] == item["resource_id"])["recovery_ref"] = ref
             except (ValueError, OSError):
                 pass  # The removal result already records the operative blocker.
-        retained = [i for i, r in self.state["resources"].items() if r["status"] != "removed" and i not in [b["resource_id"] for b in blocked]]
-        if self.state["merge"] and not blocked and all(r["status"] == "removed" for r in self.state["resources"].values()):
-            self.state["lifecycle"] = "closed"
-        elif self.state["lifecycle"] == "closed":
-            self.state["lifecycle"] = "cleanup_pending"
+        blocked_ids = {item["resource_id"] for item in blocked}
+        retained = [name for name, resource in resources.items()
+                    if resource["status"] != "removed" and name not in blocked_ids]
+        unregistered_recovery_refs = []
+        if self.state["merge"]:
+            registered = {self.recovery_ref(name) for name, resource in resources.items()
+                          if resource["kind"] == "worktree"}
+            unregistered_recovery_refs = sorted(self.feature_recovery_refs() - registered)
+            if not (blocked or retained or recovery_refs or unregistered_recovery_refs):
+                self.state["lifecycle"] = "closed"
+            elif self.state["lifecycle"] == "closed":
+                self.state["lifecycle"] = "cleanup_pending"
         return dict(lifecycle=self.state["lifecycle"], removed=removed, retained=retained, blocked=blocked,
-                    resources=self.state["resources"],
-                    recovery_refs=recovery_refs,
-                    preserved=["original checkout", "ticket/specs/reports/decisions/checkpoints/state", "recovery refs"])
+                    resources=resources, recovery_refs=recovery_refs, retired_recovery_refs=retired_recovery_refs,
+                    unregistered_recovery_refs=unregistered_recovery_refs,
+                    pr_url=(self.state["pr"] or {}).get("url"),
+                    merge_commit=(self.state["merge"] or {}).get("commit"),
+                    inventory_sha256=plan.get("inventory_sha256"),
+                    preserved=["original checkout", "ticket/specs/reports/decisions/checkpoints/state"])
 
 
 def main():

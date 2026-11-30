@@ -1489,31 +1489,123 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         self.git(self.repo, "update-ref", branch, state["tasks"]["first"]["head"])
         self.assertEqual(self.invoke("cleanup_apply", authorized=authorized)["blocked"], [])
 
-    def test_feature_cleanup_requires_merge_and_closed_is_separate(self):
-        self.finish()
-        with self.assertRaises(ValueError):
-            self.cleanup_approval(["feature"])
+    def publish_feature(self):
         self.gate("validation")
         self.gate("quality")
-        state = self.read()
-        arguments = dict(url="https://example.invalid/pr/1", head=state["integrated_head"],
+        arguments = dict(url="https://example.invalid/pr/1", head=self.read()["integrated_head"],
                          base="main", evidence="inspected provider PR identity and head")
         self.invoke("record_pr", **arguments)
-        self.assertEqual(self.read()["lifecycle"], "published")
-        with self.assertRaises(ValueError):
-            self.cleanup_approval(["feature"])
+        return arguments
+
+    def merge_feature(self, arguments):
         # Simulate a human/provider squash merge into the original base.
         self.git(self.repo, "merge", "--squash", arguments["head"])
         self.git(self.repo, "commit", "-m", "Provider squash merge")
         merge = self.git(self.repo, "rev-parse", "HEAD")
         self.invoke("record_pr", **dict(arguments, evidence="provider confirms merged", merge_commit=merge))
+        return merge
+
+    def test_one_closeout_approval_removes_remaining_resources_and_earlier_refs(self):
+        self.finish()
+        with self.assertRaises(ValueError):
+            self.cleanup_approval(["feature"])
+        arguments = self.publish_feature()
+        self.assertEqual(self.read()["lifecycle"], "published")
+        with self.assertRaisesRegex(ValueError, "verified PR merge"):
+            self.invoke("cleanup_plan", closeout=True)
+        incremental = self.cleanup_approval(["task-first"])
+        result = self.invoke("cleanup_apply", authorized=incremental)
+        task_ref, = result["recovery_refs"]
+        merge = self.merge_feature(arguments)
         self.assertEqual(self.read()["lifecycle"], "merged")
-        authorized = self.cleanup_approval(["task-first", "feature"])
-        result = self.invoke("cleanup_apply", authorized=authorized)
+        plan = self.invoke("cleanup_plan", closeout=True)
+        self.assertEqual([item["kind"] for item in plan["inventory"]],
+                         ["worktree", "recovery_ref", "recovery_ref"])
+        ref_entries = plan["inventory"][1:]
+        self.assertEqual([item["ref"] for item in ref_entries],
+                         ["refs/feature-workflow/sample/feature", task_ref])
+        self.assertTrue(all(not item["reachable_from_merge"] for item in ref_entries))
+        with self.assertRaisesRegex(ValueError, "Exact inventory approval"):
+            self.invoke("cleanup_apply", authorized=incremental)
+        approved = dict(incremental, inventory_sha256=plan["inventory_sha256"])
+        result = self.invoke("cleanup_apply", authorized=approved)
         self.assertEqual(result["lifecycle"], "closed")
+        self.assertEqual(result["pr_url"], arguments["url"])
+        self.assertEqual(result["merge_commit"], merge)
         self.assertEqual(result["blocked"], [])
+        self.assertEqual(result["recovery_refs"], [])
+        self.assertCountEqual(result["retired_recovery_refs"], [item["ref"] for item in ref_entries])
+        self.assertEqual(self.git(self.repo, "for-each-ref", "refs/feature-workflow/sample/"), "")
+        self.assertEqual(self.invoke("cleanup_apply", authorized=approved), result)
+        self.assertEqual(self.invoke("cleanup_status"), result)
         self.assertTrue((self.repo / "tracked.txt").exists())
         self.assertTrue((self.path / "state.json").exists())
+
+    def test_legacy_closed_feature_can_retire_refs_and_resume_after_git_deletion(self):
+        self.finish()
+        incremental = self.cleanup_approval(["task-first"])
+        self.invoke("cleanup_apply", authorized=incremental)
+        merge = self.merge_feature(self.publish_feature())
+        feature_approval = self.cleanup_approval(["feature"])
+        partial = self.invoke("cleanup_apply", authorized=feature_approval)
+        self.assertEqual(partial["lifecycle"], "cleanup_pending")
+        # Earlier helpers only retained the original and archived inventories.
+        state = self.read()
+        state["lifecycle"] = "closed"
+        for resource in state["resources"].values():
+            resource.pop("recovery_head")
+        workflow.atomic_json(self.path / "state.json", state)
+        unrelated_ref = "refs/feature-workflow/other/feature"
+        self.git(self.repo, "update-ref", unrelated_ref, merge)
+
+        plan = self.invoke("cleanup_plan", closeout=True)
+        self.assertEqual([item["kind"] for item in plan["inventory"]], ["recovery_ref", "recovery_ref"])
+        approved = dict(incremental, inventory_sha256=plan["inventory_sha256"])
+        original_git = workflow.git
+
+        def interrupt_after_delete(repo, *args, **kwargs):
+            result = original_git(repo, *args, **kwargs)
+            if args[:3] == ("update-ref", "--no-deref", "-d"):
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(workflow, "git", side_effect=interrupt_after_delete):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke("cleanup_apply", authorized=approved)
+        self.assertEqual(self.read()["cleanup"]["items"][0]["status"], "removing")
+        self.assertEqual(self.invoke("cleanup_apply", authorized=approved)["lifecycle"], "closed")
+        self.assertEqual(self.git(self.repo, "rev-parse", unrelated_ref), merge)
+
+    def test_closeout_preserves_refs_until_resources_finish_and_blocks_changed_or_unknown_refs(self):
+        self.finish()
+        merge = self.merge_feature(self.publish_feature())
+        plan = self.invoke("cleanup_plan", closeout=True)
+        approved = dict(self.approved, feature_id="sample", inventory_sha256=plan["inventory_sha256"])
+        feature = Path(self.read()["feature_worktree"])
+        untracked = feature / "user file.txt"
+        untracked.write_text("preserve this file", encoding="utf-8")
+
+        result = self.invoke("cleanup_apply", authorized=approved)
+        task_ref, = result["recovery_refs"]
+        self.assertEqual(task_ref, "refs/feature-workflow/sample/task-first")
+        self.assertEqual(result["retired_recovery_refs"], [])
+        self.assertTrue(untracked.is_file())
+        untracked.unlink()
+
+        task_entry = next(entry for entry in plan["inventory"] if entry.get("ref") == task_ref)
+        self.git(self.repo, "update-ref", task_ref, merge)
+        unknown = "refs/feature-workflow/sample/unknown"
+        self.git(self.repo, "update-ref", unknown, merge)
+        result = self.invoke("cleanup_apply", authorized=approved)
+        self.assertEqual(result["lifecycle"], "cleanup_pending")
+        self.assertEqual(result["unregistered_recovery_refs"], [unknown])
+        self.assertEqual(self.git(self.repo, "rev-parse", task_ref), merge)
+        self.assertEqual(self.git(self.repo, "rev-parse", unknown), merge)
+        self.assertTrue(any(item.get("recovery_ref") == task_ref for item in result["blocked"]))
+
+        self.git(self.repo, "update-ref", task_ref, task_entry["head"], merge)
+        self.git(self.repo, "update-ref", "-d", unknown, merge)
+        self.assertEqual(self.invoke("cleanup_apply", authorized=approved)["lifecycle"], "closed")
 
     def test_unknown_directory_files_and_shared_docker_are_protected(self):
         directory = self.path / "temp with spaces"
