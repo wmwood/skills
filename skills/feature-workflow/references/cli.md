@@ -27,9 +27,9 @@ The helper derives and validates the new path using the primary checkout and the
 | record-pr | orchestrator | url, head, base, evidence; optional merge_commit after inspecting merged PR service evidence |
 | finish-worktree-attempt | orchestrator | resource_id, report (full attempt report object) |
 | record-build-output | orchestrator | resource_id, directories (worktree-relative output roots), command (trusted synchronous argument array) |
-| cleanup-plan | orchestrator | resource_ids. Optional replaces_inventory_sha256 identifies the exact unfinished inventory to archive and replace. Returns the new inventory and digest for approval. |
+| cleanup-plan | orchestrator | Supply resource_ids for incremental cleanup or closeout: true after verified merge to include all remaining registered resources and exact recovery refs. Optional replaces_inventory_sha256 identifies the exact unfinished inventory to archive and replace. Returns the inventory and digest for approval. |
 | cleanup-apply | orchestrator | authorized: human, evidence, date, feature_id, inventory_sha256 |
-| cleanup-status | orchestrator | no fields; removed, retained, blocked, preserved evidence and lifecycle |
+| cleanup-status | orchestrator | no fields. Reports resource disposition, remaining, retired and unregistered recovery refs, PR URL, merge commit, inventory digest, preserved evidence and lifecycle. |
 
 Approval object: `human`, `evidence` (session/message reference), `date` (ISO date). The helper binds approval to the copied spec revision and SHA256. The agent must actually obtain and inspect human approval; fabricated fields do not authorize anything. Initial approval covers ticket and specification. No decision questions about inspectable repository facts.
 
