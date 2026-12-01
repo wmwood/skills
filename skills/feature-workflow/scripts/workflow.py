@@ -189,9 +189,16 @@ def check_new_worktree(repo, destination, branch):
     require(not destination.exists() and not destination.is_symlink(),
             "Worktree destination already exists")
     git(repo, "check-ref-format", "--branch", branch)
-    result = subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
-                             "refs/heads/" + branch], capture_output=True)
-    require(result.returncode == 1, "Branch exists or cannot be checked")
+    requested_ref = "refs/heads/" + branch
+    existing_refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines()
+    # Windows filesystems normally resolve loose refs without regard to case.
+    requested_key = requested_ref.casefold() if os.name == "nt" else requested_ref
+    for existing_ref in existing_refs:
+        existing_key = existing_ref.casefold() if os.name == "nt" else existing_ref
+        require(existing_key != requested_key and
+                not existing_key.startswith(requested_key + "/") and
+                not requested_key.startswith(existing_key + "/"),
+                f"Branch ref conflicts with {existing_ref}: {requested_ref}")
 
 
 def new_worktree(repo, destination, branch, base):
@@ -203,7 +210,7 @@ def initialize(repo, feature_id, ticket, spec, approved, base="HEAD", workspace=
     repo = Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
     workspace = workspace_destination(repo, feature_id, workspace)
     approval(approved)
-    branch = "codex/" + feature_id
+    branch = "feature/" + feature_id
     check_new_worktree(repo, workspace / "feature", branch)
     commit = git(repo, "rev-parse", "--verify", base + "^{commit}")
     for filename in ("AGENTS.md", "GLOSSARY.md"):
@@ -311,7 +318,6 @@ class Workspace:
         require(all(self.state["tasks"][d]["status"] == "complete" for d in task["depends_on"]),
                 "Dependencies incomplete")
         head = self.feature_head()
-        # Git cannot have both refs/heads/codex/x and codex/x/task.
         branch = "codex/" + self.state["feature_id"] + "-task-" + task_id
         destination = self.path / "tasks" / task_id
         require(destination.resolve() == destination, f"Linked task worktree path: {destination}")
