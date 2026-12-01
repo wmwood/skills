@@ -140,8 +140,47 @@ class WorkflowTests(unittest.TestCase):
         state = json.loads(result.stdout)
         expected = self.path.parent / "linked"
         self.assertEqual(Path(state["feature_worktree"]), expected / "feature")
-        self.assertTrue((expected / "state.json").is_file())
+        recorded = json.loads((expected / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["feature_branch"], "feature/linked")
+        self.assertEqual(recorded["feature_branch"], "feature/linked")
+        self.assertEqual(recorded["resources"]["feature"]["branch"], "feature/linked")
+        self.assertEqual(self.git(expected / "feature", "symbolic-ref", "--short", "HEAD"),
+                         "feature/linked")
         self.assertEqual(state["base_commit"], self.git(checkout, "rev-parse", "HEAD"))
+
+    def test_existing_codex_branches_can_resume_and_integrate_new_and_existing_tasks(self):
+        tree = self.state["feature_worktree"]
+        legacy_branch = "codex/sample"
+        self.git(tree, "branch", "-m", legacy_branch)
+        legacy_state = self.read()
+        legacy_state["feature_branch"] = legacy_branch
+        legacy_state["resources"]["feature"]["branch"] = legacy_branch
+        workflow.atomic_json(self.path / "state.json", legacy_state)
+
+        self.add()
+        task_tree = self.implement()
+        legacy_task_branch = "codex/sample-task-first"
+        self.git(task_tree, "branch", "-m", legacy_task_branch)
+        legacy_state = self.read()
+        legacy_state["tasks"]["first"]["branch"] = legacy_task_branch
+        legacy_state["resources"]["task-first"]["branch"] = legacy_task_branch
+        workflow.atomic_json(self.path / "state.json", legacy_state)
+
+        self.review()
+        self.invoke("integrate", task_id="first", message="Add independent output in first.txt")
+        self.finish("second")
+
+        state = self.read()
+        self.assertEqual(state["tasks"]["first"]["branch"], legacy_task_branch)
+        self.assertEqual(state["resources"]["task-first"]["branch"], legacy_task_branch)
+        self.assertEqual(self.git(task_tree, "symbolic-ref", "--short", "HEAD"), legacy_task_branch)
+        self.assertEqual(state["tasks"]["first"]["status"], "complete")
+        self.assertEqual(state["tasks"]["second"]["branch"], "task/sample/second")
+        self.assertEqual(state["tasks"]["second"]["status"], "complete")
+        self.assertEqual(state["feature_branch"], legacy_branch)
+        self.assertEqual(state["resources"]["feature"]["branch"], legacy_branch)
+        self.assertEqual(self.git(tree, "symbolic-ref", "--short", "HEAD"), legacy_branch)
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), state["integrated_head"])
 
     def test_initialization_with_separate_git_metadata_requires_primary_checkout_path(self):
         primary = self.root / "separate checkout"
@@ -192,6 +231,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(other.exists())
         self.assertEqual(self.git(self.repo, "show-ref"), refs)
 
+    def test_initialization_rejects_branch_ref_conflicts_before_reserving_workspace(self):
+        repo = self.root / "branch conflict repo"
+        repo.mkdir()
+        self.git(repo, "init", "-b", "main")
+        for name in ("AGENTS.md", "GLOSSARY.md"):
+            shutil.copyfile(self.repo / name, repo / name)
+        self.git(repo, "add", "AGENTS.md", "GLOSSARY.md")
+        self.git(repo, "-c", "user.name=Workflow Test", "-c", "user.email=workflow@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-m", "Branch conflict baseline")
+        feature_id = "blocked"
+        destination = self.root / "branch conflict repo-features" / feature_id
+        conflicts = ["feature", "feature/blocked", "feature/blocked/child"]
+        if os.name == "nt":
+            conflicts.append("Feature")
+        for branch in conflicts:
+            with self.subTest(branch=branch):
+                self.git(repo, "branch", branch)
+                refs = self.git(repo, "show-ref")
+                with self.assertRaisesRegex(ValueError, "Branch ref conflicts"):
+                    workflow.initialize(repo, feature_id, self.ticket, self.specification, self.approved)
+                self.assertFalse(destination.parent.exists())
+                self.assertEqual(self.git(repo, "show-ref"), refs)
+                self.git(repo, "branch", "-D", branch)
+
     def test_initialization_rejects_target_under_another_git_checkout(self):
         self.git(self.path.parent, "init", "-b", "main")
         with self.assertRaisesRegex(ValueError, "outside any Git checkout"):
@@ -210,10 +273,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "show-ref"), refs)
         self.assertFalse(destination.exists())
 
+    def test_task_branch_conflict_leaves_pending_task_and_resources_unchanged(self):
+        self.add()
+        self.git(self.repo, "branch", "task/sample")
+        state = self.read()
+        with self.assertRaisesRegex(ValueError, "Branch ref conflicts"):
+            self.invoke("start_task", task_id="first", owner="author-first")
+        self.assertEqual(self.read(), state)
+        self.assertFalse((self.path / "tasks" / "first").exists())
+
     def test_task_and_review_worktrees_are_under_the_feature_workspace(self):
         self.add()
         task_tree = self.implement()
         self.assertEqual(task_tree, self.path / "tasks" / "first")
+        self.assertEqual(self.git(task_tree, "symbolic-ref", "--short", "HEAD"), "task/sample/first")
+        task_state = self.read()
+        self.assertEqual(task_state["tasks"]["first"]["branch"], "task/sample/first")
+        self.assertEqual(task_state["resources"]["task-first"]["branch"], "task/sample/first")
         review_tree = self.path / "reviews" / "first-review"
         review_branch = "codex/sample-review-first"
         self.git(self.repo, "worktree", "add", "-b", review_branch, str(review_tree),
@@ -1470,7 +1546,7 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         private.unlink()
         self.git(tree, "checkout", "-b", "unrelated-branch")
         self.assertTrue(self.invoke("cleanup_apply", authorized=authorized)["blocked"])
-        self.git(tree, "checkout", "codex/sample-task-first")
+        self.git(tree, "checkout", self.read()["tasks"]["first"]["branch"])
         self.assertFalse(self.invoke("cleanup_apply", authorized=authorized)["blocked"])
 
     def test_interrupted_cleanup_resumes_after_worktree_removal(self):
