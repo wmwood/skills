@@ -148,7 +148,7 @@ class WorkflowTests(unittest.TestCase):
                          "feature/linked")
         self.assertEqual(state["base_commit"], self.git(checkout, "rev-parse", "HEAD"))
 
-    def test_existing_codex_feature_branch_can_resume_and_integrate(self):
+    def test_existing_codex_branches_can_resume_and_integrate_new_and_existing_tasks(self):
         tree = self.state["feature_worktree"]
         legacy_branch = "codex/sample"
         self.git(tree, "branch", "-m", legacy_branch)
@@ -157,11 +157,26 @@ class WorkflowTests(unittest.TestCase):
         legacy_state["resources"]["feature"]["branch"] = legacy_branch
         workflow.atomic_json(self.path / "state.json", legacy_state)
 
-        self.finish()
+        self.add()
+        task_tree = self.implement()
+        legacy_task_branch = "codex/sample-task-first"
+        self.git(task_tree, "branch", "-m", legacy_task_branch)
+        legacy_state = self.read()
+        legacy_state["tasks"]["first"]["branch"] = legacy_task_branch
+        legacy_state["resources"]["task-first"]["branch"] = legacy_task_branch
+        workflow.atomic_json(self.path / "state.json", legacy_state)
+
+        self.review()
+        self.invoke("integrate", task_id="first", message="Add independent output in first.txt")
+        self.finish("second")
 
         state = self.read()
-        self.assertEqual(state["tasks"]["first"]["branch"], "codex/sample-task-first")
+        self.assertEqual(state["tasks"]["first"]["branch"], legacy_task_branch)
+        self.assertEqual(state["resources"]["task-first"]["branch"], legacy_task_branch)
+        self.assertEqual(self.git(task_tree, "symbolic-ref", "--short", "HEAD"), legacy_task_branch)
         self.assertEqual(state["tasks"]["first"]["status"], "complete")
+        self.assertEqual(state["tasks"]["second"]["branch"], "task/sample/second")
+        self.assertEqual(state["tasks"]["second"]["status"], "complete")
         self.assertEqual(state["feature_branch"], legacy_branch)
         self.assertEqual(state["resources"]["feature"]["branch"], legacy_branch)
         self.assertEqual(self.git(tree, "symbolic-ref", "--short", "HEAD"), legacy_branch)
@@ -258,10 +273,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "show-ref"), refs)
         self.assertFalse(destination.exists())
 
+    def test_task_branch_conflict_leaves_pending_task_and_resources_unchanged(self):
+        self.add()
+        self.git(self.repo, "branch", "task/sample")
+        state = self.read()
+        with self.assertRaisesRegex(ValueError, "Branch ref conflicts"):
+            self.invoke("start_task", task_id="first", owner="author-first")
+        self.assertEqual(self.read(), state)
+        self.assertFalse((self.path / "tasks" / "first").exists())
+
     def test_task_and_review_worktrees_are_under_the_feature_workspace(self):
         self.add()
         task_tree = self.implement()
         self.assertEqual(task_tree, self.path / "tasks" / "first")
+        self.assertEqual(self.git(task_tree, "symbolic-ref", "--short", "HEAD"), "task/sample/first")
+        task_state = self.read()
+        self.assertEqual(task_state["tasks"]["first"]["branch"], "task/sample/first")
+        self.assertEqual(task_state["resources"]["task-first"]["branch"], "task/sample/first")
         review_tree = self.path / "reviews" / "first-review"
         review_branch = "codex/sample-review-first"
         self.git(self.repo, "worktree", "add", "-b", review_branch, str(review_tree),
@@ -1518,7 +1546,7 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         private.unlink()
         self.git(tree, "checkout", "-b", "unrelated-branch")
         self.assertTrue(self.invoke("cleanup_apply", authorized=authorized)["blocked"])
-        self.git(tree, "checkout", "codex/sample-task-first")
+        self.git(tree, "checkout", self.read()["tasks"]["first"]["branch"])
         self.assertFalse(self.invoke("cleanup_apply", authorized=authorized)["blocked"])
 
     def test_interrupted_cleanup_resumes_after_worktree_removal(self):

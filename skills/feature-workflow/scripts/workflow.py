@@ -318,9 +318,10 @@ class Workspace:
         require(all(self.state["tasks"][d]["status"] == "complete" for d in task["depends_on"]),
                 "Dependencies incomplete")
         head = self.feature_head()
-        branch = "codex/" + self.state["feature_id"] + "-task-" + task_id
+        branch = f"task/{self.state['feature_id']}/{task_id}"
         destination = self.path / "tasks" / task_id
         require(destination.resolve() == destination, f"Linked task worktree path: {destination}")
+        check_new_worktree(self.state["repo"], destination, branch)
         self.state["resources"]["task-" + task_id] = dict(kind="worktree", path=str(destination),
             branch=branch, owner=owner, purpose="task", task_id=task_id, status="creating")
         atomic_json(self.path / "state.json", self.state)
