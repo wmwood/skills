@@ -12,8 +12,10 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.1.0"
-SCHEMA = 2
+VERSION = "1.2.0"
+SCHEMA = 3
+ISOLATED_SCHEMA = 2
+RECOVERABLE_KINDS = ("worktree", "feature_branch")
 
 if os.name == "nt":
     import ctypes
@@ -188,6 +190,10 @@ def workspace_destination(repo, feature_id, workspace):
 def check_new_worktree(repo, destination, branch):
     require(not destination.exists() and not destination.is_symlink(),
             "Worktree destination already exists")
+    check_new_branch(repo, branch)
+
+
+def check_new_branch(repo, branch):
     git(repo, "check-ref-format", "--branch", branch)
     requested_ref = "refs/heads/" + branch
     existing_refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines()
@@ -206,30 +212,129 @@ def new_worktree(repo, destination, branch, base):
     git(repo, "worktree", "add", "-b", branch, str(destination), base)
 
 
-def initialize(repo, feature_id, ticket, spec, approved, base="HEAD", workspace=None):
+def checkout_identity(path):
+    top, directory, common = git(path, "rev-parse", "--path-format=absolute",
+                                 "--show-toplevel", "--git-dir", "--git-common-dir").splitlines()
+    require(Path(top).resolve() == Path(path), "Checkout path changed")
+    metadata = Path(directory).resolve()
+    info = metadata.stat()
+    return {"path": str(Path(top).resolve()), "git_dir": str(metadata),
+            "common_dir": str(Path(common).resolve()), "git_dir_id": f"{info.st_dev}:{info.st_ino}"}
+
+
+def clean_checkout(identity):
+    path = identity["path"]
+    require(checkout_identity(path) == identity, "Checkout identity changed")
+    directory = Path(identity["git_dir"])
+    require(not any(os.path.lexists(directory / marker) for marker in
+                    ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                     "rebase-apply", "sequencer", "BISECT_START", "index.lock")),
+            "Git operation in progress in the current checkout")
+    branch = git(path, "symbolic-ref", "HEAD").removeprefix("refs/heads/")
+    require(not git(path, "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+                    "--untracked-files=all", "--ignore-submodules=none"), "Current checkout must be clean")
+    index = git(path, "ls-files", "-v", "-z", raw=True).split("\0")[:-1]
+    require(all(entry[0] != "S" and not entry[0].islower() for entry in index),
+            "Index flags can conceal tracked worktree changes")
+    return branch, git(path, "rev-parse", "HEAD")
+
+
+def verify_checkout_transition(path, before, after):
+    diff = git(path, "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none",
+               before, after, "--", raw=True).split("\0")
+    for metadata, relative in zip(diff[::2], diff[1::2]):
+        old_mode, new_mode, *_ = metadata[1:].split()
+        if "160000" in (old_mode, new_mode):
+            submodule = Path(path) / relative
+            if os.path.lexists(submodule):
+                info = submodule.lstat()
+                require(stat.S_ISDIR(info.st_mode) and
+                        not getattr(info, "st_file_attributes", 0) & 0x400 and not any(submodule.iterdir()),
+                        f"Checkout transition would change a populated submodule: {relative}")
+
+
+@contextmanager
+def workspace_lock(path, actor, role):
+    lock = path / ".workflow.lock"
+    with lock.open("x", encoding="utf-8") as stream:
+        json.dump({"actor": actor, "role": role, "pid": os.getpid()}, stream)
+    try:
+        yield
+    finally:
+        lock.unlink()
+
+
+def finish_current_setup(workspace, state):
+    identity = state["checkout"]
+    actual = clean_checkout(identity)
+    target = (state["feature_branch"], state["base_commit"])
+    if actual != target:
+        original = state["original"]
+        require(actual == (original["branch"], original["head"]),
+                "Checkout does not match initialization intent")
+        check_new_branch(identity["path"], target[0])
+        verify_checkout_transition(identity["path"], actual[1], target[1])
+        require(clean_checkout(identity) == actual, "Checkout changed before initialization switch")
+        git(identity["path"], "-c", "submodule.recurse=false",
+            "switch", "--no-overwrite-ignore", "--no-track", "-c", *target)
+    require(clean_checkout(identity) == target, "Cannot verify the intended feature checkout")
+    state["resources"]["feature"]["status"] = "present"
+    atomic_json(workspace / "state.json", state)
+    return state
+
+
+def recover_initialization(workspace, actor):
+    with workspace_lock(workspace, actor, "planner"):
+        require(not os.path.lexists(workspace / "state.json"), "Workspace is already initialized")
+        state = json.loads((workspace / "checkpoints/initialization.json").read_text(encoding="utf-8"))
+        require(state["schema_version"] == SCHEMA and state["checkout_mode"] == "current-folder" and
+                state["resources"]["feature"]["status"] == "creating" and
+                Path(state["workspace"]) == workspace, "Current-folder initialization intent required")
+        require(digest(workspace / "ticket.md") == state["ticket_sha256"] and
+                digest(workspace / "specs/0001.md") == state["spec_sha256"],
+                "Initialization artifacts changed")
+        return finish_current_setup(workspace, state)
+
+
+def initialize(repo, feature_id, ticket, spec, approved, base="HEAD", workspace=None,
+               checkout_mode="separate-worktree"):
     repo = Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
     workspace = workspace_destination(repo, feature_id, workspace)
     approval(approved)
     branch = "feature/" + feature_id
-    check_new_worktree(repo, workspace / "feature", branch)
+    require(checkout_mode in ("separate-worktree", "current-folder"), "Unknown checkout mode")
+    current = checkout_mode == "current-folder"
+    if current:
+        check_new_branch(repo, branch)
+        identity = checkout_identity(repo)
+        starting_branch, starting_head = clean_checkout(identity)
+    else:
+        check_new_worktree(repo, workspace / "feature", branch)
     commit = git(repo, "rev-parse", "--verify", base + "^{commit}")
+    if current:
+        verify_checkout_transition(repo, starting_head, commit)
     for filename in ("AGENTS.md", "GLOSSARY.md"):
         git(repo, "cat-file", "-e", commit + ":" + filename)
     # Read inputs before reserving the destination; no partial copy from missing inputs.
     ticket_bytes, spec_bytes = Path(ticket).read_bytes(), Path(spec).read_bytes()
-    original = {"branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+    original = {"branch": starting_branch if current else git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
                 "head": git(repo, "rev-parse", "HEAD"),
                 "status": git(repo, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")}
+    if current:
+        require((original["branch"], original["head"]) == (starting_branch, starting_head) and
+                not original["status"], "Current checkout changed during initialization")
     try:
         workspace.mkdir(parents=True, exist_ok=False)
     except PermissionError as error:
         raise ValueError(f"Write access to required feature workspace denied: {workspace}. {error}") from error
     for name in ("specs", "reports", "decisions", "checkpoints", "tasks", "reviews"):
         (workspace / name).mkdir()
+    if current:
+        (workspace / "integrations").mkdir()
     (workspace / "ticket.md").write_bytes(ticket_bytes)
     (workspace / "specs/0001.md").write_bytes(spec_bytes)
-    state = dict(schema_version=SCHEMA, library_version=VERSION, feature_id=feature_id,
-                 repo=str(repo), original=original, feature_branch=branch,
+    state = dict(schema_version=ISOLATED_SCHEMA, library_version=VERSION, feature_id=feature_id,
+                 repo=str(repo), original=original, checkout_mode=checkout_mode, feature_branch=branch,
                  feature_worktree=str(workspace / "feature"), base_commit=commit,
                  integrated_head=commit,
                  ticket_sha256=digest(workspace / "ticket.md"), spec_revision=1,
@@ -240,6 +345,13 @@ def initialize(repo, feature_id, ticket, spec, approved, base="HEAD", workspace=
                  resources={}, cleanup=None, generation=0)
     state["resources"]["feature"] = dict(kind="worktree", path=state["feature_worktree"],
         branch=branch, owner=feature_id, purpose="feature", task_id=None, status="creating")
+    if current:
+        state.update(schema_version=SCHEMA, checkout=identity,
+                     workspace=str(workspace), feature_worktree=str(repo))
+        state["resources"]["feature"].update(kind="feature_branch", path=str(repo))
+        with workspace_lock(workspace, "initialization", "planner"):
+            atomic_json(workspace / "checkpoints/initialization.json", state)
+            return finish_current_setup(workspace, state)
     atomic_json(workspace / "checkpoints/initialization.json", state)
     new_worktree(repo, workspace / "feature", branch, commit)
     state["resources"]["feature"]["status"] = "present"
@@ -255,15 +367,16 @@ class Workspace:
 
     @contextmanager
     def transaction(self):
-        lock = self.path / ".workflow.lock"
-        # Exclusive creation; never automatically break a stale lock.
-        with lock.open("x", encoding="utf-8") as stream:
-            json.dump({"actor": self.actor, "role": self.role, "pid": os.getpid()}, stream)
-        try:
+        with workspace_lock(self.path, self.actor, self.role):
             self.state = json.loads((self.path / "state.json").read_text(encoding="utf-8"))
-            require(self.state["schema_version"] == SCHEMA and
+            require(((self.state["schema_version"] == ISOLATED_SCHEMA and not self.current_folder()) or
+                     (self.state["schema_version"] == SCHEMA and self.current_folder())) and
                     self.state["library_version"].split(".")[0] == VERSION.split(".")[0],
                     "Incompatible workspace; invoke manual Library Update")
+            if self.current_folder():
+                require(self.state["repo"] == self.state["checkout"]["path"] and
+                        checkout_identity(self.state["repo"]) == self.state["checkout"],
+                        "Permanent checkout identity changed")
             require(digest(self.path / "ticket.md") == self.state["ticket_sha256"],
                     "Original ticket changed")
             require(digest(self.spec_path()) == self.state["spec_sha256"], "Specification changed")
@@ -273,8 +386,9 @@ class Workspace:
             yield self
             self.state["generation"] += 1
             atomic_json(self.path / "state.json", self.state)
-        finally:
-            lock.unlink()
+
+    def current_folder(self):
+        return self.state.get("checkout_mode") == "current-folder"
 
     def spec_path(self):
         return self.path / "specs" / ("%04d.md" % self.state["spec_revision"])
@@ -284,10 +398,15 @@ class Workspace:
 
     def feature_head(self, expected=True):
         tree = self.state["feature_worktree"]
-        require(git(tree, "symbolic-ref", "--short", "HEAD") == self.state["feature_branch"],
-                "Feature worktree branch mismatch")
-        require(not git(tree, "status", "--porcelain"), "Feature worktree must be clean")
-        head = git(tree, "rev-parse", "HEAD")
+        if self.current_folder():
+            require(tree == self.state["checkout"]["path"], "Current checkout path mismatch")
+            branch, head = clean_checkout(self.state["checkout"])
+            require(branch == self.state["feature_branch"], "Feature checkout branch mismatch")
+        else:
+            require(git(tree, "symbolic-ref", "--short", "HEAD") == self.state["feature_branch"],
+                    "Feature worktree branch mismatch")
+            require(not git(tree, "status", "--porcelain"), "Feature worktree must be clean")
+            head = git(tree, "rev-parse", "HEAD")
         if expected:
             require(head == self.state["integrated_head"], "Unexpected/stale feature HEAD; reconcile Git evidence")
         return head
@@ -399,16 +518,30 @@ class Workspace:
                 "Task branch mismatch")
         require(all(self.state["tasks"][d]["status"] == "complete" for d in task["depends_on"]),
                 "Dependencies incomplete")
-        tree = self.state["feature_worktree"]
         before = self.feature_head()
+        tree = self.state["feature_worktree"]
         git(tree, "merge-base", "--is-ancestor", task["base_commit"], task["head"])
         git(tree, "merge-base", "--is-ancestor", task["base_commit"], before)
         intent = dict(task=task_id, source_head=task["head"], parent=before,
                       spec_revision=self.state["spec_revision"], phase="prepared")
+        if self.current_folder():
+            resource_id = "integration-" + str(self.state["generation"])
+            require(resource_id not in self.state["resources"], "Integration resource already recorded")
+            path = self.cleanup_path(self.path / "integrations" / resource_id)
+            branch = "feature-integration/" + self.state["feature_id"] + "/" + resource_id
+            check_new_worktree(self.state["repo"], path, branch)
+            self.state["resources"][resource_id] = dict(kind="worktree", purpose="integration",
+                path=str(path), branch=branch, owner=self.actor, task_id=task_id, status="creating")
+            intent["resource_id"] = resource_id
+            tree = str(path)
         self.state["integration"] = intent
         # Persist intent BEFORE mutation; failures intentionally leave a blocking checkpoint.
         atomic_json(self.path / "state.json", self.state)
         atomic_json(self.path / "checkpoints" / ("integration-" + str(self.state["generation"]) + ".json"), intent)
+        if self.current_folder():
+            new_worktree(self.state["repo"], Path(tree), branch, before)
+            self.state["resources"][resource_id]["status"] = "present"
+            atomic_json(self.path / "state.json", self.state)
         git(tree, "merge", "--squash", "--", task["head"])
         require(git(tree, "diff", "--cached", "--stat"), "Empty squash; investigate duplicate integration")
         expected_tree = git(tree, "write-tree")
@@ -426,9 +559,37 @@ class Workspace:
         require(git(tree, "rev-parse", "HEAD^") == before and
                 git(tree, "rev-parse", "HEAD^{tree}") == expected_tree, "Unexpected integration commit")
         require(not git(tree, "status", "--porcelain"), "Commit left dirty feature worktree")
+        if self.current_folder():
+            self.record_candidate(intent, commit)
+            self.apply_candidate(intent)
+        return self.complete_integration(intent, commit)
+
+    def record_candidate(self, intent, commit):
+        self.verify_candidate(intent, commit)
+        intent["candidate"] = commit
+        resource = self.state["resources"][intent["resource_id"]]
+        resource.update(status="present", integration_head=commit)
+        atomic_json(self.path / "state.json", self.state)
+
+    def apply_candidate(self, intent):
+        commit = intent["candidate"]
+        self.verify_candidate(intent, commit)
+        head = self.feature_head(expected=False)
+        if head != commit:
+            require(head == intent["parent"] == self.state["integrated_head"],
+                    "Unexpected/stale feature HEAD; reconcile Git evidence")
+            path = self.state["feature_worktree"]
+            verify_checkout_transition(path, head, commit)
+            require(self.feature_head() == head, "Checkout changed before integration")
+            git(path, "-c", "submodule.recurse=false",
+                "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--", commit)
+        require(self.feature_head(expected=False) == commit, "Cannot verify the applied integration candidate")
+
+    def complete_integration(self, intent, commit):
+        task = self.state["tasks"][intent["task"]]
         task.update(status="complete", integration_commit=commit)
         self.state["integrated_head"] = commit
-        intent.update(phase="committed", commit=commit, tree=expected_tree)
+        intent.update(phase="committed", commit=commit)
         task["integration_evidence"] = dict(intent)
         atomic_json(self.path / "checkpoints" / ("result-" + str(self.state["generation"]) + ".json"), intent)
         self.state["integration"] = None
@@ -451,34 +612,59 @@ class Workspace:
             require(result.returncode == 0, "Integrated task checks failed; preserve checkpoint and repair")
         return results
 
+    def verify_candidate(self, intent, commit):
+        repo = self.state["repo"]
+        require(intent.get("tree") and intent.get("tests") and
+                all(test["exit_code"] == 0 for test in intent["tests"]),
+                "Missing prepared tree/test evidence")
+        require(git(repo, "rev-parse", commit + "^") == intent["parent"] and
+                git(repo, "rev-parse", commit + "^{tree}") == intent["tree"], "Ambiguous integration commit")
+        message = git(repo, "log", "-1", "--format=%B", commit)
+        for trailer in ("Feature: " + self.state["feature_id"], "Task: " + intent["task"],
+                        "Source-Head: " + intent["source_head"], "Spec-Revision: " + str(intent["spec_revision"])):
+            require(trailer in message.splitlines(), "Commit trailers mismatch")
+        require(intent["spec_revision"] == self.state["spec_revision"], "Recovery spec mismatch")
+
+    def recover_current_integration(self, intent, head):
+        if not intent.get("candidate"):
+            require(head == intent["parent"] == self.state["integrated_head"],
+                    "Unexpected/stale feature HEAD; reconcile Git evidence")
+            resource_id = intent["resource_id"]
+            resource = self.state["resources"][resource_id]
+            path = self.cleanup_path(resource["path"])
+            ref = "refs/heads/" + resource["branch"]
+            if not os.path.lexists(path) and self.cleanup_ref_head(ref) is None:
+                require(resource["status"] == "creating" and not self.cleanup_branch_in_use(ref),
+                        "Integration worktree disappeared")
+                del self.state["resources"][resource_id]
+            else:
+                candidate = self.cleanup_worktree_head(path, resource["branch"])
+                if candidate != intent["parent"]:
+                    self.record_candidate(intent, candidate)
+                else:
+                    resource.update(status="present", integration_head=candidate)
+            if not intent.get("candidate"):
+                self.state["integration"] = None
+                return {"recovered": "no-mutation", "head": head}
+        self.apply_candidate(intent)
+        head = self.complete_integration(intent, intent["candidate"])
+        return {"recovered": "committed", "head": head}
+
     def recover(self):
         self.only("orchestrator")
         intent = self.state["integration"]
         require(intent, "No integration checkpoint to reconcile")
-        tree = self.state["feature_worktree"]
         head = self.feature_head(expected=False)
+        if self.current_folder():
+            return self.recover_current_integration(intent, head)
         if head == intent["parent"]:
             # Clean unchanged Git proves no pending squash or commit remains.
             self.state["integration"] = None
             return {"recovered": "no-mutation", "head": head}
-        require(intent.get("tree") and intent.get("tests"), "Missing prepared tree/test evidence")
-        require(git(tree, "rev-parse", "HEAD^") == intent["parent"] and
-                git(tree, "rev-parse", "HEAD^{tree}") == intent["tree"], "Ambiguous integration commit")
-        message = git(tree, "log", "-1", "--format=%B")
-        for trailer in ("Feature: " + self.state["feature_id"], "Task: " + intent["task"],
-                        "Source-Head: " + intent["source_head"],
-                        "Spec-Revision: " + str(intent["spec_revision"])):
-            require(trailer in message.splitlines(), "Commit trailers mismatch")
-        require(intent["spec_revision"] == self.state["spec_revision"], "Recovery spec mismatch")
-        task = self.state["tasks"][intent["task"]]
-        self.run_tests(task, tree)
-        require(self.feature_head(expected=False) == head and git(tree, "rev-parse", "HEAD^{tree}") == intent["tree"],
-                "Recovery checks changed feature worktree")
-        task.update(status="complete", integration_commit=head)
-        task["integration_evidence"] = dict(intent, phase="committed", commit=head)
-        self.state["integrated_head"] = head
-        self.state["integration"] = None
-        self.invalidate()
+        self.verify_candidate(intent, head)
+        self.run_tests(self.state["tasks"][intent["task"]], self.state["feature_worktree"])
+        require(self.feature_head(expected=False) == head, "Recovery checks changed feature worktree")
+        self.complete_integration(intent, head)
         return {"recovered": "committed", "head": head}
 
     def revise(self, spec, approved, affected_tasks):
@@ -567,6 +753,11 @@ class Workspace:
         require((kind in ("worktree", "directory") and path and Path(path).is_absolute()) or
                 (kind in ("container", "network") and docker_id and re.fullmatch(r"[a-f0-9]{64}", docker_id)),
                 "Exact absolute path or full Docker ID required")
+        require(purpose != "integration", "Integration worktrees are registered only by integration")
+        if path and self.current_folder():
+            self.protect_current_path(Path(path))
+        if kind == "worktree" and self.current_folder():
+            require(branch != self.state["feature_branch"], "Permanent feature branch is protected")
         if kind == "worktree" and purpose in ("task", "review"):
             worktree = Path(path)
             folder = "tasks" if purpose == "task" else "reviews"
@@ -606,8 +797,8 @@ class Workspace:
                     resource["owner"] != task["owner"], "Worktree does not match the submitted review")
         else:
             require(path.relative_to(self.path).parts[0] not in
-                    ("specs", "reports", "decisions", "checkpoints", "tasks", "reviews", "planning"),
-                    "Gate worktree must be separate from durable evidence and task/review paths")
+                    ("specs", "reports", "decisions", "checkpoints", "tasks", "reviews", "integrations", "planning"),
+                    "Gate worktree must be separate from durable evidence and other worktree paths")
             require(task_id is None and head == self.state["integrated_head"] and
                     resource["owner"] not in {t["owner"] for t in self.state["tasks"].values()},
                     "Worktree does not match the integrated feature head or independent gate owner")
@@ -651,9 +842,17 @@ class Workspace:
         require(result.returncode == 0, result.stderr.strip() or "Docker operation failed")
         return result.stdout
 
+    def protect_current_path(self, path):
+        checkout = Path(self.state["checkout"]["path"])
+        path = path.resolve()
+        require(not (path.is_relative_to(checkout) or checkout.is_relative_to(path)),
+                "Permanent checkout is protected")
+
     def cleanup_path(self, value):
         raw = Path(value)
         path = raw.resolve()
+        if self.current_folder():
+            self.protect_current_path(path)
         require(raw.is_absolute() and path != self.path and inside(path, self.path) and
                 path != Path(self.state["repo"]).resolve(), "Unsafe cleanup path")
         # Include Windows junctions and other reparse points in the link check.
@@ -696,6 +895,11 @@ class Workspace:
         if purpose == "feature":
             require(self.state["merge"] and head == self.state["merge"]["head"] and
                     resource["path"] == self.state["feature_worktree"], "Feature requires verified PR merge")
+            return evidence
+        if purpose == "integration":
+            require(self.current_folder() and head == resource.get("integration_head") and
+                    Path(resource["path"]).parent == self.path / "integrations",
+                    "Integration worktree lacks reconciled evidence")
             return evidence
         require(purpose in ("task", "review"), "Unknown worktree cleanup purpose")
         task_id = resource["task_id"]
@@ -935,9 +1139,35 @@ class Workspace:
         r["head"] = head
         return r
 
-    def cleanup_plan(self, resource_ids=None, replaces_inventory_sha256=None, closeout=False):
+    def inspect_feature_branch(self, resource, switch_to):
+        self.verify_closeout_merge()
+        require(self.current_folder() and resource["branch"] == self.state["feature_branch"] and
+                resource["path"] == self.state["checkout"]["path"], "Feature branch identity mismatch")
+        branch = resource["branch"]
+        head = self.cleanup_ref_head("refs/heads/" + branch)
+        require(head == self.state["merge"]["head"], "Feature branch tip differs from the published HEAD")
+        snapshot = dict(resource, head=head)
+        if self.cleanup_branch_in_use("refs/heads/" + branch):
+            require(switch_to, "Feature branch is in use; approve a checkout switch or switch it yourself")
+            active_branch, active_head = clean_checkout(self.state["checkout"])
+            require((active_branch, active_head) == (branch, head),
+                    "Feature branch is in use outside the permanent checkout")
+            require(git(self.state["repo"], "check-ref-format", "--branch", switch_to) == switch_to,
+                    "Checkout switch requires an exact local branch name")
+            require(switch_to != branch, "Checkout switch requires a different local branch")
+            destination = "refs/heads/" + switch_to
+            destination_head = self.cleanup_ref_head(destination)
+            require(destination_head and not self.cleanup_branch_in_use(destination),
+                    "Destination must be an available local branch")
+            verify_checkout_transition(resource["path"], head, destination_head)
+            snapshot["switch"] = dict(checkout=self.state["checkout"], branch=switch_to, head=destination_head)
+        return snapshot
+
+    def cleanup_plan(self, resource_ids=None, replaces_inventory_sha256=None, closeout=False, switch_to=None):
         self.only("orchestrator")
         require(type(closeout) is bool, "Closeout must be a boolean")
+        require(switch_to is None or (self.current_folder() and closeout and isinstance(switch_to, str)
+                                     and bool(switch_to)), "Checkout switch requires current-folder closeout")
         if closeout:
             require(resource_ids is None, "Closeout inventories all remaining resources")
             self.verify_closeout_merge()
@@ -955,12 +1185,26 @@ class Workspace:
         else:
             require(replaces_inventory_sha256 is None, "No unfinished cleanup inventory to replace")
 
-        inventory, items = [], []
+        inventory, items, deferred = [], [], {}
         for resource_id in resource_ids:
             resource = self.state["resources"][resource_id]
             require(resource["status"] == "present", "Cleanup requires a present registered resource")
             snapshot, item = unfinished.get(resource_id, (None, None))
-            if item and item["status"] == "removing":
+            if resource["kind"] == "feature_branch":
+                require(closeout, "Feature branch requires verified closeout")
+                if item and item["status"] == "removing":
+                    require(switch_to is None or snapshot.get("switch", {}).get("branch") == switch_to,
+                            "Resume the approved checkout switch and deletion before changing the destination")
+                    inventory.append(snapshot)
+                    items.append(item)
+                    continue
+                try:
+                    inventory.append(dict(resource_id=resource_id,
+                                          **self.inspect_feature_branch(resource, switch_to)))
+                except (ValueError, OSError) as error:
+                    deferred[resource_id] = str(error)
+                    continue
+            elif item and item["status"] == "removing":
                 require(resource["kind"] == "worktree",
                         "Resume interrupted directory or Docker removal before replacing it")
                 try:
@@ -982,20 +1226,26 @@ class Workspace:
                             "Cannot replace a cleanup inventory with different preservation evidence")
                     inventory.append(dict(resource_id=resource_id, **refreshed))
             else:
-                inventory.append(dict(resource_id=resource_id, **self.inspect_resource(resource)))
+                try:
+                    inventory.append(dict(resource_id=resource_id, **self.inspect_resource(resource)))
+                except (ValueError, OSError) as error:
+                    if not (closeout and self.current_folder() and resource["purpose"] == "integration"):
+                        raise
+                    deferred[resource_id] = str(error)
+                    continue
             items.append(dict(resource_id=resource_id, status="pending"))
-        if closeout:
-            worktree_heads = {snapshot["resource_id"]: snapshot["head"]
-                              for snapshot in inventory if snapshot["kind"] == "worktree"}
+        if closeout and not deferred:
+            removal_heads = {snapshot["resource_id"]: snapshot["head"]
+                              for snapshot in inventory if snapshot["kind"] in RECOVERABLE_KINDS}
             resources = self.state["resources"]
             legacy = {name for name, resource in resources.items()
                       if resource["kind"] == "worktree" and resource["status"] == "removed" and
                       not resource.get("recovery_head")}
             legacy_heads = self.legacy_recovery_heads(legacy)
             for name, resource in sorted(resources.items()):
-                if resource["kind"] != "worktree" or resource.get("recovery_retired"):
+                if resource["kind"] not in RECOVERABLE_KINDS or resource.get("recovery_retired"):
                     continue
-                head = worktree_heads.get(name) or legacy_heads.get(name) or resource["recovery_head"]
+                head = removal_heads.get(name) or legacy_heads.get(name) or resource["recovery_head"]
                 if name in legacy_heads:
                     resource["recovery_head"] = head
                 recovery_id = "recovery:" + name
@@ -1004,14 +1254,24 @@ class Workspace:
                                 reachable_from_merge=self.closeout_ancestor(head, self.state["merge"]["commit"]))
                 old_snapshot, item = unfinished.get(recovery_id, (None, None))
                 current = self.cleanup_ref_head(snapshot["ref"])
-                may_be_missing = name in worktree_heads or (item and item["status"] == "removing")
+                may_be_missing = name in removal_heads or (item and item["status"] == "removing")
                 require(current is not None or may_be_missing, "Recovery ref is missing: " + snapshot["ref"])
                 require(current is None or current == head, "Recovery ref changed: " + snapshot["ref"])
                 if item:
                     require(snapshot == old_snapshot, "Recovery inventory changed for " + name)
                 inventory.append(snapshot)
                 items.append(item or dict(resource_id=recovery_id, status="pending"))
-            require(inventory, "No registered resources or recovery refs left to remove")
+        if not inventory:
+            require(all(item["status"] != "removing" for _, item in unfinished.values()),
+                    "Resume partially removed resources before deferring cleanup")
+            require(deferred, "No registered resources or recovery refs left to remove")
+            self.state["lifecycle"] = "cleanup_pending"
+            if previous:
+                self.archive_cleanup_inventory(previous)
+            self.state["cleanup"] = None
+            self.state["cleanup_authorization"] = None
+            self.state["cleanup_deferred"] = deferred
+            return dict(inventory=[], items=[], inventory_sha256=None, deferred=deferred)
         inventory_ids = {entry["resource_id"] for entry in inventory}
         require(all(item["status"] != "removing" or name in inventory_ids
                     for name, (_, item) in unfinished.items()),
@@ -1023,10 +1283,13 @@ class Workspace:
                 require(token != previous["inventory_sha256"], "Resume unchanged cleanup with its existing approval")
             self.archive_cleanup_inventory(previous)
         self.state["cleanup"] = dict(inventory=inventory, inventory_sha256=token, items=items)
+        if self.current_folder():
+            self.state["cleanup_deferred"] = deferred
         self.state["cleanup_authorization"] = None
         if closeout:
             self.state["lifecycle"] = "cleanup_pending"
-        return self.state["cleanup"]
+        plan = self.state["cleanup"]
+        return dict(plan, deferred=deferred) if self.current_folder() else plan
 
     def verify_closeout_merge(self):
         merge = self.state["merge"]
@@ -1111,7 +1374,7 @@ class Workspace:
     def verify_inventory_resource(snapshot, resource):
         require(resource["status"] == "present" and all(
             resource.get(key) == value for key, value in snapshot.items()
-            if key not in ("resource_id", "head", "worktree_evidence", "output_inventory")
+            if key not in ("resource_id", "head", "worktree_evidence", "output_inventory", "switch")
         ), "Resource inventory changed")
 
     @staticmethod
@@ -1481,6 +1744,52 @@ class Workspace:
         self.require_branch_unused(ref, recovery, expected, may_restore=True)
         require(self.cleanup_ref_head(ref) is None, "Branch reappeared after deletion")
 
+    def apply_feature_switch(self, snapshot, item):
+        target = snapshot["switch"]
+        require(target["checkout"] == self.state["checkout"], "Permanent checkout identity changed")
+        source_ref = "refs/heads/" + snapshot["branch"]
+        target_ref = "refs/heads/" + target["branch"]
+        actual = clean_checkout(target["checkout"])
+        destination = (target["branch"], target["head"])
+        require(self.cleanup_ref_head(target_ref) == target["head"], "Approved destination branch changed")
+        if actual != destination or not item.get("switch_started"):
+            require(actual == (snapshot["branch"], snapshot["head"]),
+                    "Approved checkout switch preconditions changed")
+            item["switch_started"] = True
+            atomic_json(self.path / "state.json", self.state)
+            verify_checkout_transition(target["checkout"]["path"], actual[1], destination[1])
+            require(self.cleanup_ref_head(source_ref) == snapshot["head"] and
+                    self.cleanup_ref_head(target_ref) == target["head"] and
+                    not self.cleanup_branch_in_use(target_ref) and clean_checkout(target["checkout"]) == actual,
+                    "Approved checkout switch preconditions changed")
+            git(target["checkout"]["path"], "-c", "submodule.recurse=false",
+                "switch", "--no-overwrite-ignore", "--no-guess", "--", target["branch"])
+            require(clean_checkout(target["checkout"]) == destination, "Cannot verify the approved checkout switch")
+        item["switched"] = True
+        atomic_json(self.path / "state.json", self.state)
+
+    def remove_feature_branch(self, snapshot, item, resource):
+        self.verify_closeout_merge()
+        recovery = self.recovery_ref(item["resource_id"])
+        if item["status"] != "removing":
+            if not item.get("switch_started"):
+                switch_to = snapshot.get("switch", {}).get("branch")
+                require(self.inspect_feature_branch(resource, switch_to) ==
+                        {key: value for key, value in snapshot.items() if key != "resource_id"},
+                        "Feature branch inventory changed; create a new approved plan")
+            if snapshot.get("switch") and not item.get("switched"):
+                self.apply_feature_switch(snapshot, item)
+            require(self.cleanup_ref_head("refs/heads/" + snapshot["branch"]) == snapshot["head"],
+                    "Approved feature branch tip changed")
+            self.preserve_cleanup_head(recovery, snapshot["head"])
+            item.update(status="removing", branch_removing=False)
+            atomic_json(self.path / "state.json", self.state)
+        require(self.cleanup_ref_head(recovery) == snapshot["head"], "Feature branch recovery ref changed")
+        current = self.cleanup_ref_head("refs/heads/" + snapshot["branch"])
+        require(current == snapshot["head"] or (current is None and item.get("branch_removing")),
+                "Feature branch changed before its deletion was journaled")
+        self.remove_cleanup_branch(snapshot, item, recovery)
+
     def cleanup_apply(self, authorized):
         self.only("orchestrator")
         approval(authorized)
@@ -1507,6 +1816,8 @@ class Workspace:
                 self.verify_inventory_resource(snapshot, resource)
                 if resource["kind"] == "worktree":
                     self.remove_cleanup_worktree(snapshot, item, resource)
+                elif resource["kind"] == "feature_branch":
+                    self.remove_feature_branch(snapshot, item, resource)
                 else:
                     if item["status"] != "removing":
                         self.inspect_resource(resource)
@@ -1525,7 +1836,7 @@ class Workspace:
                             self.docker(resource["kind"], "rm", resource["docker_id"])
                 item.update(status="removed", error=None)
                 resource["status"] = "removed"
-                if resource["kind"] == "worktree":
+                if resource["kind"] in RECOVERABLE_KINDS:
                     resource["recovery_head"] = snapshot["head"]
                 atomic_json(self.path / "state.json", self.state)
             except (ValueError, OSError, KeyError, TypeError) as error:
@@ -1538,11 +1849,11 @@ class Workspace:
     def verify_removed_resource(self, resource):
         if resource["kind"] in ("worktree", "directory"):
             require(not os.path.lexists(resource["path"]), "Removed path reappeared; preserve new contents")
-            if resource["kind"] == "worktree":
-                ref = "refs/heads/" + resource["branch"]
-                require(self.cleanup_ref_head(ref) is None and not self.cleanup_branch_in_use(ref),
-                        "Removed branch reappeared or is checked out")
-        else:
+        if resource["kind"] in RECOVERABLE_KINDS:
+            ref = "refs/heads/" + resource["branch"]
+            require(self.cleanup_ref_head(ref) is None and not self.cleanup_branch_in_use(ref),
+                    "Removed branch reappeared or is checked out")
+        if resource["kind"] in ("container", "network"):
             ids = self.docker(resource["kind"], "ls", "--no-trunc", "--quiet", *
                               (["--all"] if resource["kind"] == "container" else [])).splitlines()
             require(resource["docker_id"] not in ids, "Removed Docker resource still present")
@@ -1568,7 +1879,7 @@ class Workspace:
                 name = snapshot["worktree_id"]
                 resource = resources[name]
                 ref, head = snapshot["ref"], snapshot["head"]
-                require(resource["kind"] == "worktree" and resource.get("recovery_head") == head and
+                require(resource["kind"] in RECOVERABLE_KINDS and resource.get("recovery_head") == head and
                         ref == self.recovery_ref(name), "Recovery ref ownership or commit changed")
                 actual = self.cleanup_ref_head(ref)
                 require(actual == head or (actual is None and item["status"] == "removing"),
@@ -1601,7 +1912,7 @@ class Workspace:
             resource = resources[resource_id]
             try:
                 self.verify_removed_resource(resource)
-                if resource["kind"] == "worktree":
+                if resource["kind"] in RECOVERABLE_KINDS:
                     ref = self.recovery_ref(resource_id)
                     recovered = self.cleanup_ref_head(ref)
                     if resource.get("recovery_retired"):
@@ -1616,7 +1927,7 @@ class Workspace:
                 removed.remove(resource_id)
                 blocked.append(dict(resource_id=resource_id, status="verification_blocked", error=str(error)))
         for snapshot, item in zip(plan.get("inventory", []), plan["items"]):
-            if snapshot["kind"] != "worktree" or item["status"] == "removed":
+            if snapshot["kind"] not in RECOVERABLE_KINDS or item["status"] == "removed":
                 continue
             ref = self.recovery_ref(item["resource_id"])
             try:
@@ -1631,7 +1942,7 @@ class Workspace:
         unregistered_recovery_refs = []
         if self.state["merge"]:
             registered = {self.recovery_ref(name) for name, resource in resources.items()
-                          if resource["kind"] == "worktree"}
+                          if resource["kind"] in RECOVERABLE_KINDS}
             unregistered_recovery_refs = sorted(self.feature_recovery_refs() - registered)
             if not (blocked or retained or recovery_refs or unregistered_recovery_refs):
                 self.state["lifecycle"] = "closed"
@@ -1642,13 +1953,13 @@ class Workspace:
                     unregistered_recovery_refs=unregistered_recovery_refs,
                     pr_url=(self.state["pr"] or {}).get("url"),
                     merge_commit=(self.state["merge"] or {}).get("commit"),
-                    inventory_sha256=plan.get("inventory_sha256"),
+                    inventory_sha256=plan.get("inventory_sha256"), deferred=self.state.get("cleanup_deferred", {}),
                     preserved=["original checkout", "ticket/specs/reports/decisions/checkpoints/state"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["init", "add-task", "start-task", "submit", "review", "return-task",
+    parser.add_argument("operation", choices=["init", "recover-init", "add-task", "start-task", "submit", "review", "return-task",
                         "integrate", "recover", "revise", "gate", "pr-ready", "record-pr", "register-resource",
                         "finish-worktree-attempt", "record-build-output", "cleanup-plan", "cleanup-apply",
                         "cleanup-status"])
@@ -1664,6 +1975,11 @@ def main():
             require(args.role == "planner", "Initialization requires planner")
             require(args.actor, "Actor identity required")
             result = initialize(**request)
+        elif args.operation == "recover-init":
+            require(args.role == "planner" and args.actor and request == {},
+                    "Initialization recovery requires planner, actor and empty request")
+            require(args.workspace and Path(args.workspace).is_absolute(), "Absolute workspace required")
+            result = recover_initialization(Path(args.workspace).resolve(), args.actor)
         else:
             require(args.workspace and Path(args.workspace).is_absolute(), "Absolute workspace required")
             with Workspace(args.workspace, args.actor, args.role).transaction() as workspace:

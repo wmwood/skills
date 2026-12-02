@@ -53,7 +53,7 @@ Working directory: repository root. Required tools as above. Choose a new archiv
     python -m unittest discover -s 'tests' -v
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
     New-Item -ItemType Directory -Path 'outputs' -Force -ErrorAction Stop | Out-Null
-    python 'scripts/package_library.py' --output 'outputs/feature-skills-1.1.0.zip'
+    python 'scripts/package_library.py' --output 'outputs/feature-skills-1.2.0.zip'
     if ($LASTEXITCODE -ne 0) { throw 'Packaging failed; inspect archive before retrying' }
 }
 ```
@@ -64,7 +64,7 @@ Working directory: repository root. Required tools as above. Choose a new archiv
 python 'scripts/validate_library.py' &&
     python -m unittest discover -s 'tests' -v &&
     mkdir -p -- 'outputs' &&
-    python 'scripts/package_library.py' --output 'outputs/feature-skills-1.1.0.zip'
+    python 'scripts/package_library.py' --output 'outputs/feature-skills-1.2.0.zip'
 ```
 
 The archive root contains all sibling skill directories and `library-manifest.json`, with library/schema version and SHA256 hashes for each skill resource. Caches/bytecode are excluded. Hashes detect accidental differences; they are not signatures. Distribute validation/platform results and limitations alongside the archive.

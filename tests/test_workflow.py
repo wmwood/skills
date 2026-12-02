@@ -111,6 +111,342 @@ class WorkflowTests(unittest.TestCase):
         report.update(changes)
         return self.invoke("gate", kind=kind, report=report)
 
+    def setup_current_folder(self):
+        self.path = self.path.with_name("local")
+        return workflow.initialize(self.repo, "local", self.ticket, self.specification,
+                                   self.approved, checkout_mode="current-folder")
+
+    def approve_cleanup_plan(self, plan):
+        return dict(self.approved, feature_id="local", inventory_sha256=plan["inventory_sha256"])
+
+    def publish_and_merge_current_folder(self):
+        arguments = self.publish_feature()
+        provider = self.root / "provider checkout"
+        self.git(self.repo, "worktree", "add", str(provider), "main")
+        self.git(provider, "merge", "--squash", arguments["head"])
+        self.git(provider, "commit", "-m", "Provider squash merge")
+        merge = self.git(provider, "rev-parse", "HEAD")
+        self.git(self.repo, "worktree", "remove", str(provider))
+        self.invoke("record_pr", **dict(arguments, evidence="provider confirms merged", merge_commit=merge))
+
+    def test_current_folder_setup_recovers_completed_switch_and_preserves_starting_ref(self):
+        before = self.git(self.repo, "rev-parse", "HEAD")
+        save = workflow.atomic_json
+
+        def interrupt(path, state):
+            if path.name == "state.json":
+                raise OSError("interrupted after switching")
+            save(path, state)
+
+        with patch.object(workflow, "atomic_json", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "after switching"):
+                self.setup_current_folder()
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "feature/local")
+        self.assertFalse((self.path / "state.json").exists())
+        request = self.root / "recovery request.json"
+        request.write_text("{}", encoding="utf-8")
+        result = subprocess.run([sys.executable, str(HELPER), "recover-init", "--workspace", str(self.path),
+                                 "--request", str(request), "--actor", "planner", "--role", "planner"],
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(result.stdout)
+        self.assertEqual((state["schema_version"], state["feature_worktree"]), (3, str(self.repo)))
+        self.assertEqual(state["original"]["head"], before)
+        self.assertEqual(self.git(self.repo, "rev-parse", "refs/heads/main"), before)
+        self.assertFalse((self.path / "feature").exists())
+
+    def test_current_folder_refuses_dirty_detached_conflicting_and_in_progress_setup(self):
+        tracked = self.repo / "tracked.txt"
+        tracked.write_text("my edit", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be clean"):
+            self.setup_current_folder()
+        self.assertEqual(tracked.read_text(encoding="utf-8"), "my edit")
+        self.git(self.repo, "restore", "tracked.txt")
+        self.git(self.repo, "switch", "--detach")
+        with self.assertRaisesRegex(ValueError, "symbolic ref"):
+            self.setup_current_folder()
+        self.git(self.repo, "switch", "main")
+        self.git(self.repo, "branch", "feature/local")
+        with self.assertRaisesRegex(ValueError, "ref conflicts"):
+            self.setup_current_folder()
+        self.git(self.repo, "branch", "-d", "feature/local")
+        git_dir = Path(self.git(self.repo, "rev-parse", "--absolute-git-dir"))
+        (git_dir / "BISECT_START").touch()
+        with self.assertRaisesRegex(ValueError, "operation in progress"):
+            self.setup_current_folder()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+
+    def test_current_folder_ignored_file_collision_blocks_switch_and_allows_recovery(self):
+        self.git(self.repo, "switch", "-c", "other-base")
+        collision = self.repo / "ignored.txt"
+        collision.write_text("tracked in baseline", encoding="utf-8")
+        self.git(self.repo, "add", collision.name)
+        self.git(self.repo, "commit", "-m", "Add tracked file to alternate baseline")
+        self.git(self.repo, "switch", "main")
+        with (self.repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            stream.write("\nignored.txt\n")
+        collision.write_text("private file", encoding="utf-8")
+        self.path = self.path.with_name("local")
+        with self.assertRaisesRegex(ValueError, "overwritten"):
+            workflow.initialize(self.repo, "local", self.ticket, self.specification, self.approved,
+                                base="other-base", checkout_mode="current-folder")
+        self.assertEqual(collision.read_text(encoding="utf-8"), "private file")
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+        collision.rename(self.root / "private file")
+        workflow.recover_initialization(self.path, "planner")
+        self.assertEqual(collision.read_text(encoding="utf-8"), "tracked in baseline")
+
+    def test_current_folder_protects_populated_submodule_with_recursion_enabled(self):
+        source = self.root / "submodule source"
+        source.mkdir()
+        self.git(source, "init", "-b", "main")
+        self.git(source, "config", "user.name", "Workflow Test")
+        self.git(source, "config", "user.email", "workflow@example.invalid")
+        self.git(source, "commit", "--allow-empty", "-m", "Submodule baseline")
+        relative = "modules/plugin"
+        self.git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", str(source), relative)
+        self.git(self.repo, "commit", "-m", "Add populated submodule")
+        self.git(self.repo, "config", "submodule.recurse", "true")
+        nested = self.repo / relative
+        data = nested / "local.data"
+        metadata = Path(self.git(nested, "rev-parse", "--absolute-git-dir"))
+        (metadata / "info").mkdir(exist_ok=True)
+        with (metadata / "info/exclude").open("a", encoding="utf-8") as stream:
+            stream.write("\nlocal.data\n")
+        data.write_text("private nested data", encoding="utf-8")
+        (source / data.name).write_text("now tracked", encoding="utf-8")
+        self.git(source, "add", data.name)
+        self.git(source, "commit", "-m", "Track a new nested file")
+        self.git(nested, "-c", "protocol.file.allow=always", "fetch", "origin", "main")
+        target = self.git(source, "rev-parse", "HEAD")
+        alternate = self.root / "alternate baseline"
+        self.git(self.repo, "worktree", "add", "-b", "alternate", str(alternate))
+        self.git(alternate, "update-index", "--cacheinfo", f"160000,{target},{relative}")
+        self.git(alternate, "commit", "-m", "Advance the recorded submodule")
+        self.git(self.repo, "worktree", "remove", str(alternate))
+
+        self.path = self.path.with_name("local")
+        with self.assertRaisesRegex(ValueError, "populated submodule"):
+            workflow.initialize(self.repo, "local", self.ticket, self.specification, self.approved,
+                                base="alternate", checkout_mode="current-folder")
+        self.assertEqual(data.read_text(encoding="utf-8"), "private nested data")
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+        self.assertFalse(self.path.exists())
+
+    def test_current_folder_integration_preserves_checkout_when_checks_fail(self):
+        state = self.setup_current_folder()
+        self.add()
+        self.implement()
+        self.review()
+        task_state = self.read()
+        task_state["tasks"]["first"]["tests"] = [[sys.executable, "-c", "raise SystemExit(1)"]]
+        workflow.atomic_json(self.path / "state.json", task_state)
+        with self.assertRaisesRegex(ValueError, "checks failed"):
+            self.invoke("integrate", task_id="first", message="Add independent output")
+        self.assertFalse((self.repo / "first.txt").exists())
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), state["base_commit"])
+        intent = self.read()["integration"]
+        scratch = Path(self.read()["resources"][intent["resource_id"]]["path"])
+        self.assertEqual(scratch.parent, self.path / "integrations")
+        self.assertTrue((scratch / "first.txt").exists())
+        self.assertEqual(self.invoke("recover")["recovered"], "no-mutation")
+
+    def test_current_folder_integration_conflict_preserves_permanent_checkout(self):
+        self.setup_current_folder()
+        self.add("first")
+        self.add("second")
+        for task in ("first", "second"):
+            self.invoke("start_task", task_id=task, owner="author-" + task)
+            worker = Path(self.read()["tasks"][task]["worktree"])
+            (worker / "tracked.txt").write_text(task, encoding="utf-8")
+            self.git(worker, "add", "tracked.txt")
+            self.git(worker, "commit", "-m", "Update tracked content for " + task)
+            self.invoke("submit", task_id=task)
+            self.review(task)
+        state = self.read()
+        state["tasks"]["first"]["tests"] = [[sys.executable, "-c", "pass"]]
+        workflow.atomic_json(self.path / "state.json", state)
+        parent = self.invoke("integrate", task_id="first", message="Update tracked content for first")
+        with self.assertRaisesRegex(ValueError, "CONFLICT"):
+            self.invoke("integrate", task_id="second", message="Update tracked content for second")
+        self.assertEqual((self.repo / "tracked.txt").read_text(encoding="utf-8"), "first")
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), parent)
+
+    def test_current_folder_integration_rechecks_user_edits_and_resumes_tested_commit(self):
+        self.setup_current_folder()
+        apply = workflow.Workspace.apply_candidate
+
+        def edit_before_apply(workspace, intent):
+            (self.repo / "local notes.txt").write_text("keep me", encoding="utf-8")
+            apply(workspace, intent)
+
+        with patch.object(workflow.Workspace, "apply_candidate", edit_before_apply):
+            with self.assertRaisesRegex(ValueError, "must be clean"):
+                self.finish()
+        candidate = self.read()["integration"]["candidate"]
+        self.assertFalse((self.repo / "first.txt").exists())
+        (self.repo / "local notes.txt").rename(self.root / "local notes.txt")
+        self.git(self.repo, "switch", "main")
+        with self.assertRaisesRegex(ValueError, "branch mismatch"):
+            self.invoke("recover")
+        self.git(self.repo, "switch", "feature/local")
+        self.git(self.repo, "commit", "--allow-empty", "-m", "Independent local commit")
+        with self.assertRaisesRegex(ValueError, "Unexpected/stale feature HEAD"):
+            self.invoke("recover")
+        self.git(self.repo, "reset", "--keep", "HEAD^")
+        self.assertEqual(self.invoke("recover")["head"], candidate)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)
+        self.assertTrue((self.repo / "first.txt").exists())
+        self.assertEqual((self.root / "local notes.txt").read_text(encoding="utf-8"), "keep me")
+        with self.assertRaisesRegex(ValueError, "Missing/stale validation"):
+            self.invoke("pr_ready")
+        self.gate("validation")
+        self.gate("quality")
+        self.assertEqual(self.invoke("pr_ready")["head"], candidate)
+
+    def test_current_folder_integration_does_not_overwrite_ignored_files(self):
+        self.setup_current_folder()
+        with (self.repo / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            stream.write("\nfirst.txt\n")
+        self.add()
+        self.invoke("start_task", task_id="first", owner="author-first")
+        worker = Path(self.read()["tasks"]["first"]["worktree"])
+        (worker / "first.txt").write_text("reviewed code", encoding="utf-8")
+        self.git(worker, "add", "-f", "first.txt")
+        self.git(worker, "commit", "-m", "Add tested output")
+        self.invoke("submit", task_id="first")
+        self.review()
+        original = self.repo / "first.txt"
+        original.write_text("private local data", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "overwritten"):
+            self.invoke("integrate", task_id="first", message="Add tested output")
+        self.assertEqual(original.read_text(encoding="utf-8"), "private local data")
+        original.rename(self.root / original.name)
+        self.invoke("recover")
+        self.assertEqual(original.read_text(encoding="utf-8"), "reviewed code")
+
+    def test_current_folder_integration_recovers_after_fast_forward(self):
+        state = self.setup_current_folder()
+        with patch.object(workflow.Workspace, "complete_integration", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.finish()
+        candidate = self.git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(candidate, self.read()["integration"]["candidate"])
+        self.assertEqual(self.invoke("recover")["head"], candidate)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD^"), state["base_commit"])
+        self.assertEqual(self.git(self.repo, "rev-list", "--count", state["base_commit"] + "..HEAD"), "1")
+
+    def test_current_folder_cleanup_approval_switches_and_recovers_before_deletion(self):
+        self.setup_current_folder()
+        self.finish()
+        self.publish_and_merge_current_folder()
+        (self.repo / "unrelated local data").mkdir()
+        with self.assertRaisesRegex(ValueError, "Permanent checkout"):
+            self.invoke("register_resource", resource_id="user-data", kind="directory", owner="user",
+                        purpose="unrelated", path=str(self.repo / "unrelated local data"))
+        (self.repo / "unrelated local data").rmdir()
+        plan = self.invoke("cleanup_plan", closeout=True, switch_to="main")
+        branch = next(item for item in plan["inventory"] if item["kind"] == "feature_branch")
+        self.assertEqual(branch["switch"]["checkout"]["path"], str(self.repo))
+        approval = self.approve_cleanup_plan(plan)
+        delete = workflow.Workspace.remove_cleanup_branch
+
+        def interrupt_after_switch(workspace, snapshot, item, recovery):
+            if snapshot["kind"] == "feature_branch":
+                raise OSError("interrupted before deletion")
+            delete(workspace, snapshot, item, recovery)
+
+        with patch.object(workflow.Workspace, "remove_cleanup_branch", interrupt_after_switch):
+            status = self.invoke("cleanup_apply", authorized=approval)
+        self.assertIn("feature", [item["resource_id"] for item in status["blocked"]])
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+        self.assertEqual(self.invoke("cleanup_apply", authorized=approval)["lifecycle"], "closed")
+        self.assertFalse(self.git(self.repo, "branch", "--list", "feature/local"))
+        self.assertTrue((self.repo / "tracked.txt").exists())
+        self.assertTrue((self.path / "ticket.md").exists())
+
+    def test_current_folder_cleanup_defers_declined_switch_and_branch_in_use_elsewhere(self):
+        self.setup_current_folder()
+        self.finish()
+        self.publish_and_merge_current_folder()
+        plan = self.invoke("cleanup_plan", closeout=True)
+        self.assertIn("feature", plan["deferred"])
+        status = self.invoke("cleanup_apply", authorized=self.approve_cleanup_plan(plan))
+        self.assertIn("task-first", status["removed"])
+        self.assertEqual(status["lifecycle"], "cleanup_pending")
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "feature/local")
+        self.git(self.repo, "switch", "main")
+        other = self.root / "another feature checkout"
+        self.git(self.repo, "worktree", "add", str(other), "feature/local")
+        plan = self.invoke("cleanup_plan", closeout=True, switch_to="main")
+        self.assertIsNone(plan["inventory_sha256"])
+        self.assertIn("outside", plan["deferred"]["feature"])
+        self.git(self.repo, "worktree", "remove", str(other))
+        plan = self.invoke("cleanup_plan", closeout=True)
+        self.assertEqual(self.invoke("cleanup_apply", authorized=self.approve_cleanup_plan(plan))["lifecycle"],
+                         "closed")
+
+    def test_current_folder_closeout_defers_dirty_integration_and_cleans_eligible_worktrees(self):
+        self.setup_current_folder()
+        self.add()
+        self.implement()
+        self.review()
+        state = self.read()
+        checks = state["tasks"]["first"]["tests"]
+        state["tasks"]["first"]["tests"] = [[sys.executable, "-c", "raise SystemExit(1)"]]
+        workflow.atomic_json(self.path / "state.json", state)
+        with self.assertRaisesRegex(ValueError, "checks failed"):
+            self.invoke("integrate", task_id="first", message="Add independent output")
+        failed = self.read()["integration"]["resource_id"]
+        self.invoke("recover")
+        state = self.read()
+        state["tasks"]["first"]["tests"] = checks
+        workflow.atomic_json(self.path / "state.json", state)
+        self.invoke("integrate", task_id="first", message="Add independent output")
+        self.publish_and_merge_current_folder()
+
+        plan = self.invoke("cleanup_plan", closeout=True)
+        self.assertIn("feature", plan["deferred"])
+        self.assertIn("Dirty/ignored", plan["deferred"][failed])
+        status = self.invoke("cleanup_apply", authorized=self.approve_cleanup_plan(plan))
+        self.assertIn("task-first", status["removed"])
+        self.assertEqual(status["lifecycle"], "cleanup_pending")
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "feature/local")
+        scratch = Path(status["resources"][failed]["path"])
+        self.assertTrue((scratch / "first.txt").exists())
+        self.git(scratch, "restore", "--source=HEAD", "--staged", "--worktree", "--", "first.txt")
+        plan = self.invoke("cleanup_plan", closeout=True, switch_to="main")
+        self.assertEqual(self.invoke("cleanup_apply", authorized=self.approve_cleanup_plan(plan))["lifecycle"],
+                         "closed")
+
+    def test_current_folder_cleanup_rejects_switch_shorthand_as_branch(self):
+        self.setup_current_folder()
+        self.finish()
+        self.publish_and_merge_current_folder()
+        self.git(self.repo, "update-ref", "refs/heads/-", "main")
+        plan = self.invoke("cleanup_plan", closeout=True, switch_to="-")
+        self.assertIn("not a valid branch name", plan["deferred"]["feature"])
+        self.assertTrue(all(item["kind"] != "feature_branch" for item in plan["inventory"]))
+
+    def test_current_folder_cleanup_changed_destination_retains_branch_and_cleans_workers(self):
+        self.setup_current_folder()
+        self.finish()
+        self.publish_and_merge_current_folder()
+        self.git(self.repo, "branch", "destination", "main")
+        plan = self.invoke("cleanup_plan", closeout=True, switch_to="destination")
+        self.git(self.repo, "branch", "-f", "destination", "feature/local")
+        status = self.invoke("cleanup_apply", authorized=self.approve_cleanup_plan(plan))
+        self.assertIn("task-first", status["removed"])
+        self.assertIn("Feature branch inventory changed", next(item["error"] for item in status["blocked"]
+                                                               if item["resource_id"] == "feature"))
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "feature/local")
+        plan = self.invoke("cleanup_plan", closeout=True, switch_to="main",
+                           replaces_inventory_sha256=plan["inventory_sha256"])
+        self.assertEqual(self.invoke("cleanup_apply", authorized=self.approve_cleanup_plan(plan))["lifecycle"],
+                         "closed")
+
     def test_initialization_preserves_dirty_staged_untracked_checkout(self):
         (self.repo / "tracked.txt").write_text("staged\n", encoding="utf-8")
         self.git(self.repo, "add", "tracked.txt")
