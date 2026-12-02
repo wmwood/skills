@@ -12,7 +12,8 @@ The helper derives and validates the new path using the primary checkout and the
 
 | Operation | Role | Required request fields |
 | --- | --- | --- |
-| init | planner | repo (checkout path), feature_id, ticket (source path), spec (source path), approved. Optional base (committed ref, default HEAD in the supplied checkout). An older request may include workspace as an exact assertion of the derived absolute path. |
+| init | planner | repo (checkout path), feature_id, ticket (source path), spec (source path), approved. Optional base (committed ref, default HEAD in the supplied checkout). Optional checkout_mode (separate-worktree by default, or current-folder when the user selects it). An older request may include workspace as an exact assertion of the derived absolute path. |
+| recover-init | planner | Empty object. Uses the absolute workspace and current-folder initialization checkpoint. Reconciles a matching completed switch or resumes from the recorded clean original branch and HEAD if the feature ref is absent. |
 | add-task | planner/orchestrator | task_id, depends_on (IDs already added), scope, acceptance_ids, tests (nonempty argument arrays) |
 | start-task | orchestrator | task_id, owner (unique implementer identity) |
 | submit | orchestrator | task_id; inspect committed worker result first |
@@ -27,9 +28,9 @@ The helper derives and validates the new path using the primary checkout and the
 | record-pr | orchestrator | url, head, base, evidence; optional merge_commit after inspecting merged PR service evidence |
 | finish-worktree-attempt | orchestrator | resource_id, report (full attempt report object) |
 | record-build-output | orchestrator | resource_id, directories (worktree-relative output roots), command (trusted synchronous argument array) |
-| cleanup-plan | orchestrator | Supply resource_ids for incremental cleanup or closeout: true after verified merge to include all remaining registered resources and exact recovery refs. Optional replaces_inventory_sha256 identifies the exact unfinished inventory to archive and replace. Returns the inventory and digest for approval. |
+| cleanup-plan | orchestrator | Supply resource_ids for incremental cleanup or closeout: true after verified merge for eligible remaining resources and recovery refs. Current folder can pass switch_to as an exact local branch name. Deferred feature branches and ineligible integration worktrees are reported in deferred; inventory_sha256 is null when nothing can be approved. Optional replaces_inventory_sha256 identifies the exact unfinished inventory to archive and replace. Returns the inventory and digest for approval. |
 | cleanup-apply | orchestrator | authorized: human, evidence, date, feature_id, inventory_sha256 |
-| cleanup-status | orchestrator | no fields. Reports resource disposition, remaining, retired and unregistered recovery refs, PR URL, merge commit, inventory digest, preserved evidence and lifecycle. |
+| cleanup-status | orchestrator | no fields. Reports resource disposition, remaining, retired and unregistered recovery refs, PR URL, merge commit, inventory digest, preserved evidence, deferred feature branch reasons, and lifecycle. |
 
 Approval object: `human`, `evidence` (session/message reference), `date` (ISO date). The helper binds approval to the copied spec revision and SHA256. The agent must actually obtain and inspect human approval; fabricated fields do not authorize anything. Initial approval covers ticket and specification. No decision questions about inspectable repository facts.
 
@@ -67,7 +68,7 @@ Compatibility: callers that previously sent only `task_id` must add `message` be
 
 ## Integration recovery
 
-The helper stores intent before Git mutation and expected staged tree plus successful checks before committing. A subsequent mutation refuses pending intent. `recover` can reconcile an unchanged clean pre-integration HEAD or one clean commit with matching parent, tree, feature/task/source/spec trailers and passing re-run checks. It cannot abort a conflicted squash or decide whether an unknown commit is legitimate. On those cases inspect Git status/diff/index and checkpoint, preserve diagnostics, then repair only the managed feature worktree under Orchestrator ownership. Never touch the original checkout or blindly repeat a squash. State is cooperative, not tamper-resistant.
+The helper stores intent before Git mutation and expected staged tree plus successful checks before committing. A subsequent mutation refuses pending intent. `recover` can reconcile an unchanged clean pre-integration HEAD or one clean commit with matching parent, tree, feature/task/source/spec trailers and passing re-run checks. It cannot abort a conflicted squash or decide whether an unknown commit is legitimate. On those cases inspect Git status/diff/index and checkpoint, preserve diagnostics, then repair only the managed feature worktree under Orchestrator ownership. In Current folder, preparation runs in a registered integration worktree. Recovery verifies existing candidate and test evidence and applies the exact candidate only from the recorded clean parent, or reconciles a prior fast-forward. Keep conflicts and ambiguous state for investigation. State is cooperative.
 
 Requirement revisions preserve completed history. Create corrective tasks for already integrated work; identify all affected unfinished tasks for revision invalidation. Even unaffected old reviews cannot integrate until refreshed for the latest revision. Agents assess product impacts; the helper does not infer them.
 

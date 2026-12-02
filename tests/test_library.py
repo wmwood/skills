@@ -36,7 +36,7 @@ class LibraryTests(unittest.TestCase):
         before = destination.read_bytes()
         with zipfile.ZipFile(destination) as archive:
             manifest = json.loads(archive.read('library-manifest.json'))
-            self.assertEqual(2, manifest['schema_version'])
+            self.assertEqual(('1.2.0', 3), (manifest['library_version'], manifest['schema_version']))
             self.assertEqual(REQUIRED, {name.split('/')[0] for name in manifest['files']})
             for name, digest in manifest['files'].items():
                 self.assertEqual(digest, hashlib.sha256(archive.read(name)).hexdigest())

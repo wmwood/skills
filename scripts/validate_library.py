@@ -11,8 +11,8 @@ REQUIRED = {
     'pre-pr-quality-gate', 'repository-initializer', 'library-update',
     'feature-workflow',
 }
-VERSION = '1.1.0'
-SCHEMA = 2
+VERSION = '1.2.0'
+SCHEMA = 3
 
 
 def validate(root: Path) -> list[str]:
