@@ -11,7 +11,7 @@ Library version: 1.2.0. State schemas: 2 for Separate worktree and 3 for Current
 - Implementer: one task branch/worktree; no canonical state writes, integration, or self-review.
 - Reviewer: different agent from author; read-only code review tied to exact commit and spec revision.
 - Validator and quality gate: independent reports on integrated feature HEAD and latest approved spec. Neither implements fixes while certifying them.
-- Initializer: isolated changes to AGENTS.md/GLOSSARY.md, preserving existing owner rules. Subsequently Orchestrator owns instruction/glossary integration; agents propose changes as scoped diffs.
+- Initializer: preserve owner rules and change AGENTS.md and GLOSSARY.md in an isolated worktree. Only [explicit greenfield setup](../../repository-initializer/SKILL.md#greenfield-setup) may first initialize Git in an empty standalone folder and create a missing empty root commit in a new or empty repository. Planner requires a committed baseline containing the reviewed files. Subsequently Orchestrator owns instruction/glossary integration and agents propose scoped diffs.
 - Library Update: explicit manual invocation only; instructions/state compatibility only, never implementation code, installs, or monitoring.
 
 ## External workspace and artifacts

@@ -31,7 +31,13 @@ For project installation, use an absolute destination ending in the existing pro
 
 ## Invoke in chat
 
-1. Use $repository-initializer when repository instructions/glossary are missing; retain its reviewed committed baseline.
+For a new project, keep the skills outside the empty target directory. Open the folder and try this request.
+
+> Use $repository-initializer in greenfield mode in this folder. We're building a scheduling service in Python. Ask me about the remaining design choices.
+
+[Greenfield setup](../skills/repository-initializer/SKILL.md#greenfield-setup) initializes Git only in an empty standalone folder. It creates an empty first commit if needed or reuses an existing empty root commit. It leaves the original folder free of application files. A generic request with no baseline stops before making changes.
+
+1. For an existing project, use $repository-initializer with a committed baseline when instructions or a glossary are missing. In either mode, give Planner the commit containing the reviewed files. The empty first commit alone is insufficient.
 2. Give $feature-planner an unstructured request or a prepared approved ticket. Planner investigates and interviews unresolved scope before approval. $ticket-writer is an optional utility for preparing one comprehensive ticket.
 3. Approve the exact scope before Planner produces tasks. Valid approved scope is reused without a redundant interview or approval unless it changes. Planning does not authorize implementation dispatch.
 4. Invoke $feature-orchestrator to execute the approved plan with independent implementers/reviewers, serial integration and exact-HEAD validation/quality gates. Draft PR publication also requires publishing authorization; agents never approve or merge it.
