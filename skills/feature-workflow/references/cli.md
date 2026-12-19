@@ -66,6 +66,12 @@ The helper appends authoritative `Feature`, `Task`, `Source-Head`, and `Spec-Rev
 
 Compatibility: callers that previously sent only `task_id` must add `message` before starting a new integration. No state-schema migration is needed. Existing schema-2 workspaces and interrupted integrations remain recoverable using their original parent/tree/trailer evidence, including historical generic subjects; never amend reviewed source commits or rewrite historical integrations to adopt this standard.
 
+## Caller timeouts and interruptions
+
+`integrate` and `recover` can run multiple sequential task checks with a ten-minute limit per check. `record-build-output` runs one synchronous build with the same limit. Budget more caller time than the combined limits plus overhead, or run and monitor the helper in a background session while the build itself remains synchronous. Never kill the helper midway or infer it stopped when the caller times out.
+
+After interruption, check the process, workspace lock, checkpoints, and actual Git evidence before retrying. Monitor a live helper to completion. A lock can be taken over only with evidence that its owner stopped and a recorded takeover. Use `recover` for pending integration before retrying and preserve ambiguous results for investigation. For an interrupted standalone `record-build-output`, inspect the saved reports and output files. Preserve unverified files and require matching recorded build evidence before claiming success or cleanup eligibility.
+
 ## Integration recovery
 
 The helper stores intent before Git mutation and expected staged tree plus successful checks before committing. A subsequent mutation refuses pending intent. `recover` can reconcile an unchanged clean pre-integration HEAD or one clean commit with matching parent, tree, feature/task/source/spec trailers and passing re-run checks. It cannot abort a conflicted squash or decide whether an unknown commit is legitimate. On those cases inspect Git status/diff/index and checkpoint, preserve diagnostics, then repair only the managed feature worktree under Orchestrator ownership. In Current folder, preparation runs in a registered integration worktree. Recovery verifies existing candidate and test evidence and applies the exact candidate only from the recorded clean parent, or reconciles a prior fast-forward. Keep conflicts and ambiguous state for investigation. State is cooperative.

@@ -19,11 +19,27 @@ A working MVP for agent-driven feature development. Agents investigate technical
 
 ## Start here
 
-Read [installation and invocation](docs/installation.md), [shared contracts](skills/feature-workflow/references/contracts.md), and [MVP limitations](docs/limitations.md). Install the entire sibling library; individual process skills depend on shared resources. This repository remains the source of truth; nothing installs or updates automatically.
+Use the same ten sibling skills in Codex and Claude Code. Follow the [installation guide](docs/installation.md) to install them together so their shared resources resolve. See the [shared contracts](skills/feature-workflow/references/contracts.md) and [platform limitations](docs/limitations.md).
 
-For a new project in an empty folder or empty Git repository, say **“Use $repository-initializer in greenfield mode in this folder.”** It asks about the project and creates Git metadata and an empty first commit only if needed. It prepares `AGENTS.md` and `GLOSSARY.md` in a separate worktree for review. Use the reviewed commit for planning. Application scaffolding can be the first feature.
+For a new project, open an empty standalone folder or empty Git repository with the skills installed outside it.
 
-For an existing project, use `$repository-initializer` with a committed baseline, then `$feature-planner` and `$feature-orchestrator`. Say **Use the current folder** to put the feature branch in your existing clean checkout. Tasks, independent checks and workflow records still use the external workspace. Pause concurrent Git operations in that checkout while Planner or Orchestrator switches branches or applies an integration. After merge, cleanup can switch you back with your approval, while keeping your folder. Planner accepts an unstructured request: it investigates, interviews and obtains explicit scope approval before producing tasks. `$ticket-writer` is an optional utility for preparing a comprehensive approved ticket; Planner reuses valid approved scope without a redundant interview. The Orchestrator dispatches independent implementers/reviewers and runs mandatory validation and quality gates. Initial ticket and subsequent consolidated specifications require human approval. Draft PR creation follows passing gates; cleanup requires separate explicit authorization bound to a concrete resource inventory. Publication, verified merge, cleanup pending and closed are distinct states. Reviewed task and review worktrees can be released after integration. Eligible validation and quality worktrees can be released once their attempt evidence is preserved. Exact verified build output can be included in an approved cleanup inventory. Feature worktree and branch removal requires verified PR merge. See the [cleanup protocol](skills/feature-workflow/references/cleanup.md).
+- **Codex** — `$repository-initializer in greenfield mode in this folder.`
+- **Claude Code** — `/repository-initializer in greenfield mode in this folder.`
+
+Initializer prepares Git metadata and an empty first commit as needed. It proposes `AGENTS.md` and `GLOSSARY.md` on an isolated branch. Use the reviewed commit for planning. Application scaffolding can be the first feature.
+
+| Action | Codex | Claude Code |
+| --- | --- | --- |
+| Prepare an existing project with a committed baseline | `$repository-initializer` | `/repository-initializer` |
+| Plan against the reviewed baseline | `$feature-planner` | `/feature-planner` |
+| Execute an approved plan | `$feature-orchestrator` | `/feature-orchestrator` |
+| Reconcile compatibility after replacing the library | `$library-update` | `/library-update` |
+
+Planner accepts an unstructured request or an approved ticket. Ticket Writer is optional. Humans approve the exact scope and authorize execution separately. Orchestrator assigns implementers, reviewers, the validator and the quality auditor. Those roles require an Orchestrator assignment. Invoke Library Update explicitly after a manual replacement.
+
+Say **Use the current folder** to put the feature branch in your existing clean checkout. Tasks, independent checks and workflow records still use the external workspace. Pause concurrent Git operations in that checkout while Planner or Orchestrator switches branches or applies an integration. After merge, cleanup can switch you back with your approval while keeping your folder.
+
+Draft PR creation follows passing gates and requires publication authority. Cleanup has separate authorization tied to the concrete resource inventory. The [cleanup protocol](skills/feature-workflow/references/cleanup.md) covers eligibility for worktrees and verified build output, and distinguishes publication, verified merge, cleanup pending and closure.
 
 ## Validate
 

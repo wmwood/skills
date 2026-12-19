@@ -1,6 +1,6 @@
 ---
 name: feature-workflow
-description: Shared operations and contracts for the modular feature development skills; use when one of those skills needs repository intelligence, state, Git, context, glossary, or publishing operations.
+description: Use when a process skill needs shared workflow contracts, operations, or helpers.
 ---
 
 # Feature Workflow Utilities
