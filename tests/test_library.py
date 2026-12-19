@@ -70,6 +70,58 @@ class LibraryTests(unittest.TestCase):
             install(fixture, destination)
         self.assertFalse(destination.exists())
 
+    def test_library_update_requires_both_platform_policies(self):
+        fixture = self.directory / 'invocation metadata'
+        shutil.copytree(ROOT / 'skills', fixture / 'skills', ignore=shutil.ignore_patterns('__pycache__'))
+        skill = fixture / 'skills' / 'library-update' / 'SKILL.md'
+        policy = skill.parent / 'agents' / 'openai.yaml'
+        valid_skill = skill.read_text(encoding='utf-8')
+        claude_key = 'disable-model-invocation: true'
+        valid_policy = 'policy:\n  allow_implicit_invocation: false\n'
+        cases = (
+            ('both present', claude_key, '', valid_policy, []),
+            ('both with comments', claude_key + ' # manual only', '',
+             'policy: # Codex\n    allow_implicit_invocation: false # manual only\n', []),
+            ('both with indented comments', claude_key + '\n  # comment', '',
+             valid_policy + '    # comment\n', []),
+            ('Claude key missing', '', '', valid_policy, ['Claude']),
+            ('Claude boolean reversed', 'disable-model-invocation: false', '', valid_policy, ['Claude']),
+            ('Claude quoted string', 'disable-model-invocation: "true"', '', valid_policy, ['Claude']),
+            ('Claude missing colon separator', 'disable-model-invocation:true', '', valid_policy, ['Claude']),
+            ('Claude multiline string', claude_key + '\n  continued', '', valid_policy, ['Claude']),
+            ('Claude key commented', '# ' + claude_key, '', valid_policy, ['Claude']),
+            ('Claude key nested', 'unrelated:\n  ' + claude_key, '', valid_policy, ['Claude']),
+            ('Claude key in an example', '', '\n' + claude_key + '\n', valid_policy, ['Claude']),
+            ('Codex file missing', claude_key, '', None, ['Codex']),
+            ('Codex policy missing', claude_key, '', 'interface: {}\n', ['Codex']),
+            ('Codex boolean reversed', claude_key, '', valid_policy.replace('false', 'true'), ['Codex']),
+            ('Codex quoted string', claude_key, '', valid_policy.replace('false', '"false"'), ['Codex']),
+            ('Codex missing colon separator', claude_key, '',
+             'policy:\n  allow_implicit_invocation:false\n', ['Codex']),
+            ('Codex multiline string', claude_key, '',
+             valid_policy + '    continued\n', ['Codex']),
+            ('Codex key commented', claude_key, '', 'policy:\n  # allow_implicit_invocation: false\n', ['Codex']),
+            ('Codex key at root', claude_key, '', 'allow_implicit_invocation: false\n', ['Codex']),
+            ('Codex key under another section', claude_key, '',
+             valid_policy.replace('policy:', 'interface:'), ['Codex']),
+            ('Codex key nested deeper', claude_key, '',
+             'policy:\n  unrelated:\n    allow_implicit_invocation: false\n', ['Codex']),
+            ('both missing', '', '', 'interface: {}\n', ['Claude', 'Codex']),
+        )
+        diagnostics = {
+            'Claude': 'library-update SKILL.md frontmatter requires disable-model-invocation: true',
+            'Codex': 'library-update agents/openai.yaml requires policy.allow_implicit_invocation: false',
+        }
+        for label, frontmatter_value, body_suffix, policy_data, rejected in cases:
+            with self.subTest(label=label):
+                data = valid_skill.replace(claude_key, frontmatter_value, 1) + body_suffix
+                skill.write_text(data, encoding='utf-8')
+                if policy_data is None:
+                    policy.unlink()
+                else:
+                    policy.write_text(policy_data, encoding='utf-8')
+                self.assertEqual([diagnostics[platform] for platform in rejected], validate(fixture))
+
     def test_single_platform_commands_rejected(self):
         fixture = self.directory / 'shell coverage'
         fixture.mkdir()

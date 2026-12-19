@@ -15,6 +15,38 @@ VERSION = '1.2.0'
 SCHEMA = 3
 
 
+def block_values(metadata: str, key: str) -> list[str]:
+    """Read direct keys in a block mapping in the supported metadata dialect."""
+    lines = [line for line in metadata.splitlines()
+             if line.strip() and not line.lstrip().startswith('#')]
+    indent = min((len(line) - len(line.lstrip(' ')) for line in lines), default=0)
+    pattern = re.compile(rf'^ {{{indent}}}{re.escape(key)}[ \t]*:(?=$|[ \t])(.*)$')
+    child_prefix = ' ' * (indent + 1)
+    values = []
+    for index, line in enumerate(lines):
+        match = pattern.fullmatch(line)
+        if not match:
+            continue
+        value = re.split(r'[ \t]+#', match[1], maxsplit=1)[0].strip()
+        following = lines[index + 1] if index + 1 < len(lines) else ''
+        if value and following.startswith(child_prefix):
+            # An indented continuation makes a plain inline scalar non-boolean.
+            value += ' ' + following.strip()
+        values.append(value)
+    return values
+
+
+def has_explicit_codex_policy(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    metadata = path.read_text(encoding='utf-8-sig')
+    policy = re.findall(r'^policy[ \t]*:[ \t]*(?:#[^\n]*)?\n'
+                        r'((?:[ \t][^\n]*\n?|#[^\n]*\n?|\n)*)', metadata, re.M)
+    return (block_values(metadata, 'policy') == ['']
+            and len(policy) == 1
+            and block_values(policy[0], 'allow_implicit_invocation') == ['false'])
+
+
 def validate(root: Path) -> list[str]:
     root = root.resolve()
     errors = []
@@ -28,6 +60,9 @@ def validate(root: Path) -> list[str]:
         if not match:
             errors.append(f'{skill.relative_to(root)}: missing frontmatter')
             continue
+        if (skill.parent.name == 'library-update'
+                and block_values(match[1], 'disable-model-invocation') != ['true']):
+            errors.append('library-update SKILL.md frontmatter requires disable-model-invocation: true')
         fields = {}
         for line in match[1].splitlines():
             if ':' in line and not line.startswith(' '):
@@ -69,8 +104,8 @@ def validate(root: Path) -> list[str]:
             if not (path.parent / target).exists():
                 errors.append(f'{path.relative_to(root)}: broken link {target}')
     policy = skills / 'library-update' / 'agents' / 'openai.yaml'
-    if not policy.exists() or 'allow_implicit_invocation: false' not in policy.read_text(encoding='utf-8'):
-        errors.append('library-update must be explicit-only')
+    if not has_explicit_codex_policy(policy):
+        errors.append('library-update agents/openai.yaml requires policy.allow_implicit_invocation: false')
     return errors
 
 

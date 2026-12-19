@@ -1,6 +1,7 @@
 ---
 name: library-update
-description: Manually reconcile instruction compatibility after installed feature skills have been overwritten, inspecting active feature state without changing implementation code.
+description: Reconcile instruction compatibility for active features. Use when the user explicitly requests a manual update after replacing installed skills.
+disable-model-invocation: true
 ---
 
 # Library Update
