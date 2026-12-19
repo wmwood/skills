@@ -1,6 +1,6 @@
 ---
 name: ticket-writer
-description: Optionally investigate and interview through a dependency-aware design tree to prepare one comprehensive human-approved feature ticket, without decomposing or implementing it.
+description: Use when the user wants to clarify feature scope or prepare a single human-approved feature ticket.
 ---
 
 # Ticket Writer

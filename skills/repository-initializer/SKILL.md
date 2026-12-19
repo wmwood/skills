@@ -1,6 +1,6 @@
 ---
 name: repository-initializer
-description: Prepare reviewed instructions and a glossary for an existing repository or an explicitly requested greenfield project, or manually prepare and validate a skill library release.
+description: Use when preparing repository instructions and a glossary, setting up an explicitly requested greenfield project, or manually preparing and validating a skill library release.
 ---
 
 # Repository Initializer

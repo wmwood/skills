@@ -1,12 +1,12 @@
 ---
 name: feature-validator
-description: Validate the integrated feature against every acceptance criterion in the latest human-approved specification and report exact-HEAD evidence.
+description: Use when feature-orchestrator assigns validation of the integrated feature against the latest approved specification.
 ---
 
 # Feature Validator
 
 ## Activation and inputs
-Use after reviewed task integration, after a requirements revision, or after PR feedback changes. Inputs: integrated feature HEAD, latest consolidated approved spec/revision/digest, ticket history, repository instructions, task evidence and report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [shared operations](../feature-workflow/references/operations.md).
+Activate only when feature-orchestrator assigns feature validation after reviewed task integration, a requirements revision, or changes from PR feedback. Inputs: integrated feature HEAD, latest consolidated approved spec/revision/digest, ticket history, repository instructions, task evidence and report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [shared operations](../feature-workflow/references/operations.md).
 
 ## Authority
 Independently validate the integrated result. Do not implement fixes, change requirements, integrate branches, mark tasks complete, publish a PR or write canonical state. Return evidence to Orchestrator; do not certify your own implementation.

@@ -1,12 +1,12 @@
 ---
 name: pre-pr-quality-gate
-description: Perform the mandatory independent feature-level audit of completeness, maintainability, architecture, duplication, terminology and tests before draft PR creation.
+description: Use when feature-orchestrator assigns the mandatory independent audit of an integrated feature before a draft PR.
 ---
 
 # Pre-PR Quality Gate
 
 ## Activation and inputs
-Use before a draft PR and after changes that invalidate the prior gate. Inputs: integrated feature HEAD/base, latest approved consolidated spec/revision/digest, repository instructions/glossary, complete feature diff, review and validation evidence, and report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [shared operations](../feature-workflow/references/operations.md).
+Activate only when feature-orchestrator assigns the audit before a draft PR or after changes that invalidate the prior gate. Inputs: integrated feature HEAD/base, latest approved consolidated spec/revision/digest, repository instructions/glossary, complete feature diff, review and validation evidence, and report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [shared operations](../feature-workflow/references/operations.md).
 
 ## Authority
 Independently audit the whole feature. Do not implement fixes while certifying them, change product requirements, integrate, write canonical state, approve/merge a PR or waive the gate. Do not certify your own implementation; ask Orchestrator to assign an independent auditor if necessary.

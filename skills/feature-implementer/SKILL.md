@@ -1,15 +1,15 @@
 ---
 name: feature-implementer
-description: Implement one assigned feature task in its isolated worktree, verify and commit the change, then submit exact-commit evidence for independent review.
+description: Use when feature-orchestrator assigns a task to implement, test, and commit in its task worktree for independent review.
 ---
 
 # Feature Implementer
 
 ## Activation and inputs
-Use for one Orchestrator-assigned task. Inputs: unique agent identity, task scope and acceptance IDs, approved spec/revision/digest, repository instructions, isolated task worktree/branch, baseline, completed dependencies, test commands and report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [context/Git operations](../feature-workflow/references/operations.md).
+Activate only when feature-orchestrator assigns a task. Inputs: unique agent identity, task scope and acceptance IDs, approved spec/revision/digest, repository instructions, isolated task worktree/branch, baseline, completed dependencies, test commands and report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [context/Git operations](../feature-workflow/references/operations.md).
 
 ## Authority
-Edit and commit only assigned scope in the assigned task worktree. Never alter the user's original checkout, canonical state, another task, approved requirements or feature branch. Do not integrate, mark complete, self-review, approve a PR, or clean up workspaces. Propose instruction/glossary changes narrowly for controlled integration.
+An authorized feature-orchestrator dispatch permits you to edit assigned files and commit those changes locally on the assigned task branch in its assigned worktree. Never push, alter another checkout or branch, write canonical state, or change approved requirements. Do not integrate, mark complete, self-review, approve a PR, or clean up workspaces. Propose instruction/glossary changes narrowly for controlled integration.
 
 Propose affected glossary updates with concept introductions, renames or removals using the [shared glossary rules](../feature-workflow/references/operations.md#glossary-and-instructions), within assigned scope; report needed out-of-scope updates to Orchestrator.
 

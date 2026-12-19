@@ -1,12 +1,12 @@
 ---
 name: independent-code-reviewer
-description: Independently review an assigned task commit for correctness, architecture, regressions, security and test quality before feature integration.
+description: Use when feature-orchestrator assigns independent review of a task commit before integration.
 ---
 
 # Independent Code Reviewer
 
 ## Activation and inputs
-Use for pre-integration review or re-review of one task. Inputs: reviewer identity, implementer identity, exact task HEAD/base, approved spec revision, task scope, repository instructions and unique report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [review context operations](../feature-workflow/references/operations.md).
+Activate only when feature-orchestrator assigns pre-integration review or re-review of one task. Inputs: reviewer identity, implementer identity, exact task HEAD/base, approved spec revision, task scope, repository instructions and unique report destination. Read the [shared contract](../feature-workflow/references/contracts.md) and [review context operations](../feature-workflow/references/operations.md).
 
 ## Authority
 You must be a different agent from the implementer. Review independently from actual code and requirements; do not accept the author's verdict as evidence. Do not edit implementation, integrate, change canonical task state, mark complete or approve a PR. If you authored the change or cannot establish independence, request reassignment from Orchestrator.
