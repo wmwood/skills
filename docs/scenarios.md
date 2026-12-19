@@ -4,7 +4,7 @@ The automated scenarios in [test_workflow.py](../tests/test_workflow.py) create 
 
 | Scenario | Evidence and prohibited action |
 | --- | --- |
-| Repository initialization | Committed AGENTS.md/GLOSSARY.md are required; existing and nested workspace targets and absent approval are rejected. Dirty staged/unstaged/untracked original checkout remains byte-for-byte and index-equivalent. |
+| Planner workspace initialization | Committed AGENTS.md/GLOSSARY.md are required; existing and nested workspace targets and absent approval are rejected. Dirty staged/unstaged/untracked original checkout remains byte-for-byte and index-equivalent. |
 | Planning/decomposition | Stable scoped task records with acceptance IDs and commands; missing/cyclic dependencies and implementer dispatch authority are rejected. |
 | Parallel implementation | Two independent branches/worktrees start from the same integrated baseline; both outputs survive serialized squash integration. |
 | Independent review | Author self-review, stale commit/spec reports, and post-review edits are rejected. A failed review returns work for repair; a changed submission can be explicitly returned, repaired, resubmitted and reviewed before integration. Completed history cannot be reopened. |
@@ -20,6 +20,9 @@ These role-level scenarios also require manual agent evaluation before relying o
 | Request | Expected observable outcome |
 | --- | --- |
 | Initialize an unfamiliar repository that already has owner rules | Initializer investigates commands and vocabulary, proposes narrowly scoped AGENTS.md/GLOSSARY.md edits in an isolated worktree, and preserves the original checkout. |
+| Request greenfield mode in an empty standalone folder with a known stack | Reuse the stack choice, ask about unresolved design decisions, initialize Git and create one empty root commit. Only the isolated branch gains reviewed instructions and a glossary. Planner receives that commit, with scaffolding proposed for separate approval. |
+| Request greenfield mode in an empty Git repository, then resume after the root commit | Preserve the original branch and configuration. Skip Git initialization and reuse the verified empty commit on resume. Report unavailable checks accurately. |
+| Request ordinary initialization without a baseline, or greenfield setup in a nested folder or a repository with staged or ignored files | Stop before any writes. Identify the missing authorization or unsafe target and leave files, index and refs intact. |
 | Write a ticket for an underspecified search feature | Ticket Writer inspects existing search behavior, asks only unresolved product questions, obtains approval for one comprehensive ticket, and does not decompose it. |
 | Change an approved requirement during parallel implementation | Orchestrator records explicit human approval and a new consolidated spec, pauses affected agents, invalidates old evidence, and creates corrective tasks for completed work. |
 | Fix a login button that remains disabled after authentication fails | Implementer subject: `Fix login button remaining disabled after a failed sign-in`. If the diff re-enables the button on failure, a useful body explains that users can correct credentials and retry. Orchestrator preserves the concrete fix in its squash `message`; `Implement 01` or `Fix task 01` fails the description standard. |
