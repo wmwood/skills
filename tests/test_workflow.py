@@ -365,7 +365,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.invoke("cleanup_apply", authorized=approval)["lifecycle"], "closed")
         self.assertFalse(self.git(self.repo, "branch", "--list", "feature/local"))
         self.assertTrue((self.repo / "tracked.txt").exists())
-        self.assertTrue((self.path / "ticket.md").exists())
+        self.assertFalse(self.path.exists())
 
     def test_current_folder_cleanup_defers_declined_switch_and_branch_in_use_elsewhere(self):
         self.setup_current_folder()
@@ -1932,8 +1932,8 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         self.assertEqual(self.read()["lifecycle"], "merged")
         plan = self.invoke("cleanup_plan", closeout=True)
         self.assertEqual([item["kind"] for item in plan["inventory"]],
-                         ["worktree", "recovery_ref", "recovery_ref"])
-        ref_entries = plan["inventory"][1:]
+                         ["worktree", "recovery_ref", "recovery_ref", "workspace_purge"])
+        ref_entries = plan["inventory"][1:-1]
         self.assertEqual([item["ref"] for item in ref_entries],
                          ["refs/feature-workflow/sample/feature", task_ref])
         self.assertTrue(all(not item["reachable_from_merge"] for item in ref_entries))
@@ -1948,10 +1948,16 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         self.assertEqual(result["recovery_refs"], [])
         self.assertCountEqual(result["retired_recovery_refs"], [item["ref"] for item in ref_entries])
         self.assertEqual(self.git(self.repo, "for-each-ref", "refs/feature-workflow/sample/"), "")
-        self.assertEqual(self.invoke("cleanup_apply", authorized=approved), result)
-        self.assertEqual(self.invoke("cleanup_status"), result)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+        workspace = workflow.Workspace(self.path, "coordinator-session", "orchestrator")
+        with self.assertRaisesRegex(ValueError, "Exact approved purge inventory required"):
+            workspace.resume_workspace_purge(approved)
+        replay = self.resume_purge(approved, plan["inventory"])
+        self.assertEqual(replay["lifecycle"], "closed")
+        self.assertEqual(replay["merge_commit"], merge)
         self.assertTrue((self.repo / "tracked.txt").exists())
-        self.assertTrue((self.path / "state.json").exists())
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), merge)
 
     def test_closeout_plan_rejects_missing_legacy_recovery_ref(self):
         self.finish()
@@ -1990,7 +1996,7 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         self.git(self.repo, "update-ref", unrelated_ref, merge)
 
         plan = self.invoke("cleanup_plan", closeout=True)
-        self.assertEqual([item["kind"] for item in plan["inventory"]], ["recovery_ref", "recovery_ref"])
+        self.assertEqual([item["kind"] for item in plan["inventory"]], ["recovery_ref", "recovery_ref", "workspace_purge"])
         approved = dict(incremental, inventory_sha256=plan["inventory_sha256"])
         original_git = workflow.git
 
@@ -2037,6 +2043,114 @@ Path("generated/second").write_bytes(b"rebuilt by a recorded build")
         self.git(self.repo, "update-ref", task_ref, task_entry["head"], merge)
         self.git(self.repo, "update-ref", "-d", unknown, merge)
         self.assertEqual(self.invoke("cleanup_apply", authorized=approved)["lifecycle"], "closed")
+
+    def resume_purge(self, approved, inventory=None):
+        request = dict(authorized=approved)
+        if inventory is not None:
+            request["inventory"] = inventory
+        result = subprocess.run([sys.executable, str(HELPER), "cleanup-apply", "--workspace", str(self.path),
+                                 "--request", "-", "--actor", "coordinator-session", "--role", "orchestrator"],
+                                input=json.dumps(request), capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_purge_can_resume_before_staging_and_after_partial_deletion(self):
+        self.finish()
+        self.merge_feature(self.publish_feature())
+        plan = self.invoke("cleanup_plan", closeout=True)
+        approved = dict(self.approved, feature_id="sample", inventory_sha256=plan["inventory_sha256"])
+        workspace = workflow.Workspace(self.path, "coordinator-session", "orchestrator")
+        replace = Path.replace
+
+        def interrupt_journal_publish(path, destination):
+            if path == workspace.purge_journal_update():
+                raise OSError("journal publish interrupted")
+            return replace(path, destination)
+
+        with patch.object(Path, "replace", interrupt_journal_publish):
+            with self.assertRaisesRegex(OSError, "journal publish interrupted"):
+                self.invoke("cleanup_apply", authorized=approved)
+        self.assertTrue(self.path.is_dir())
+        self.assertTrue(workspace.purge_journal_update().is_file())
+
+        verify = workflow.Workspace.verify_output_entry
+        checks = []
+
+        def interrupt_after_first_removal(workspace, *args):
+            if checks:
+                raise OSError("purge interrupted")
+            checks.append(True)
+            return verify(workspace, *args)
+
+        with patch.object(workflow.Workspace, "verify_output_entry", interrupt_after_first_removal):
+            with self.assertRaisesRegex(OSError, "purge interrupted"):
+                workspace.resume_workspace_purge(approved)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(workspace.purge_stage().is_dir())
+        self.assertTrue(workspace.purge_journal().is_file())
+        with self.assertRaisesRegex(ValueError, "exact recorded purge approval"):
+            workspace.resume_workspace_purge(dict(approved, inventory_sha256="different"))
+        unlink = Path.unlink
+
+        def interrupt_journal_removal(path, *args, **kwargs):
+            if path == workspace.purge_journal():
+                raise OSError("journal removal interrupted")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt_journal_removal):
+            with self.assertRaisesRegex(OSError, "journal removal interrupted"):
+                workspace.resume_workspace_purge(approved)
+        self.assertFalse(workspace.purge_stage().exists())
+        self.assertTrue(workspace.purge_journal().is_file())
+        self.assertEqual(self.resume_purge(approved)["lifecycle"], "closed")
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_purge_keeps_unexpected_and_changed_workspace_files(self):
+        self.finish()
+        self.merge_feature(self.publish_feature())
+        unexpected = self.path / "private data.txt"
+        unexpected.write_text("preserve", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unexpected workspace path"):
+            self.invoke("cleanup_plan", closeout=True)
+        unexpected.unlink()
+        report = self.path / "reports" / "report with spaces.txt"
+        report.write_text("original", encoding="utf-8")
+        plan = self.invoke("cleanup_plan", closeout=True)
+        approved = dict(self.approved, feature_id="sample", inventory_sha256=plan["inventory_sha256"])
+        report.write_text("changed", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "inventory changed.*report with spaces"):
+            self.invoke("cleanup_apply", authorized=approved)
+        self.assertEqual(report.read_text(encoding="utf-8"), "changed")
+        self.assertTrue((self.path / "feature").is_dir())
+        revised = self.invoke("cleanup_plan", closeout=True,
+                              replaces_inventory_sha256=plan["inventory_sha256"])
+        approved["inventory_sha256"] = revised["inventory_sha256"]
+        self.assertEqual(self.invoke("cleanup_apply", authorized=approved)["lifecycle"], "closed")
+
+    def test_explicit_legacy_purge_needs_fresh_workspace_only_approval(self):
+        self.finish()
+        self.merge_feature(self.publish_feature())
+        plan = self.invoke("cleanup_plan", closeout=True)
+        state = self.read()
+        for field in ("inventory", "items"):
+            state["cleanup"][field].pop()
+        legacy_digest = workflow.Workspace.inventory_digest(state["cleanup"]["inventory"])
+        state["cleanup"]["inventory_sha256"] = legacy_digest
+        workflow.atomic_json(self.path / "state.json", state)
+        old_approval = dict(self.approved, feature_id="sample", inventory_sha256=legacy_digest)
+        self.assertEqual(self.invoke("cleanup_apply", authorized=old_approval)["lifecycle"], "cleanup_pending")
+        state = self.read()
+        state["lifecycle"] = "closed"
+        workflow.atomic_json(self.path / "state.json", state)
+        self.assertEqual(self.invoke("cleanup_status")["lifecycle"], "cleanup_pending")
+        self.assertTrue((self.path / "state.json").exists())
+        plan = self.invoke("cleanup_plan", closeout=True)
+        self.assertEqual([item["kind"] for item in plan["inventory"]], ["workspace_purge"])
+        with self.assertRaisesRegex(ValueError, "Exact inventory approval"):
+            self.invoke("cleanup_apply", authorized=old_approval)
+        approved = dict(old_approval, inventory_sha256=plan["inventory_sha256"])
+        self.assertEqual(self.invoke("cleanup_apply", authorized=approved)["lifecycle"], "closed")
+        self.assertFalse(self.path.exists())
 
     def test_unknown_directory_files_and_shared_docker_are_protected(self):
         directory = self.path / "temp with spaces"

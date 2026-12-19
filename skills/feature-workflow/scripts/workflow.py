@@ -16,6 +16,10 @@ VERSION = "1.2.0"
 SCHEMA = 3
 ISOLATED_SCHEMA = 2
 RECOVERABLE_KINDS = ("worktree", "feature_branch")
+PURGE_ID = "workspace:purge"
+PURGE_MUTABLE = frozenset(("state.json", ".workflow.lock"))
+PURGE_ROOTS = frozenset(("ticket.md", "pr.md", "specs", "reports", "decisions", "checkpoints",
+                         "planning", "tasks", "reviews", "integrations"))
 
 if os.name == "nt":
     import ctypes
@@ -147,7 +151,7 @@ def approval(value):
     return value
 
 
-def workspace_destination(repo, feature_id, workspace):
+def workspace_destination(repo, feature_id, workspace, *, closeout=False):
     records = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")
     primary = records[0].split("\0")
     require(primary[0].startswith("worktree ") and "bare" not in primary,
@@ -171,12 +175,13 @@ def workspace_destination(repo, feature_id, workspace):
     require(workspace is None or Path(workspace) == destination,
             f"Feature workspace must be {destination}")
     require(destination.resolve() == destination, f"Linked feature workspace path: {destination}")
-    require(not destination.exists() and not destination.is_symlink(),
-            f"Feature workspace already exists: {destination}")
+    if not closeout:
+        require(not os.path.lexists(destination), f"Feature workspace already exists: {destination}")
     for record in records:
         if record.startswith("worktree "):
             worktree = Path(record.split("\0", 1)[0][9:]).resolve()
-            require(not destination.is_relative_to(worktree) and not worktree.is_relative_to(destination),
+            require(not destination.is_relative_to(worktree) and
+                    (closeout or not worktree.is_relative_to(destination)),
                     "Workspace must be outside all repository worktrees")
     # Detect other checkouts even when Git discovery would refuse them due to ownership.
     for ancestor in destination.parents:
@@ -258,10 +263,12 @@ def workspace_lock(path, actor, role):
     lock = path / ".workflow.lock"
     with lock.open("x", encoding="utf-8") as stream:
         json.dump({"actor": actor, "role": role, "pid": os.getpid()}, stream)
+    lease = {"moved": False}
     try:
-        yield
+        yield lease
     finally:
-        lock.unlink()
+        if not lease["moved"]:
+            lock.unlink()
 
 
 def finish_current_setup(workspace, state):
@@ -363,11 +370,16 @@ class Workspace:
     def __init__(self, path, actor, role):
         self.path = Path(path).resolve()
         self.actor, self.role = actor, role
+        self.purge_request = None
         require(bool(actor), "Actor identity required")
 
     @contextmanager
     def transaction(self):
-        with workspace_lock(self.path, self.actor, self.role):
+        require(self.path == self.path.resolve(), "Linked or noncanonical feature workspace path")
+        self.purge_request = None
+        require(not self.purge_in_progress(), "Workspace purge pending; resume cleanup-apply")
+        with workspace_lock(self.path, self.actor, self.role) as lease:
+            require(not self.purge_in_progress(), "Workspace purge pending; resume cleanup-apply")
             self.state = json.loads((self.path / "state.json").read_text(encoding="utf-8"))
             require(((self.state["schema_version"] == ISOLATED_SCHEMA and not self.current_folder()) or
                      (self.state["schema_version"] == SCHEMA and self.current_folder())) and
@@ -386,6 +398,9 @@ class Workspace:
             yield self
             self.state["generation"] += 1
             atomic_json(self.path / "state.json", self.state)
+            if self.purge_request:
+                authorized, result = self.purge_request
+                self.start_workspace_purge(authorized, result, lease)
 
     def current_folder(self):
         return self.state.get("checkout_mode") == "current-folder"
@@ -972,12 +987,14 @@ class Workspace:
         return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
                 info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    def output_entries(self, path, roots):
+    def output_entries(self, path, roots, excluded=frozenset()):
         """Read exact contents of declared roots, including empty directories."""
         entries = {}
         pending = [root for root in roots if os.path.lexists(root)]
         while pending:
             entry = pending.pop()
+            if entry in excluded:
+                continue
             relative = entry.relative_to(path).as_posix()
             require(entry.name.casefold() != ".git" and ":" not in entry.name, "Unsafe output entry path")
             found = entry.lstat()
@@ -1261,6 +1278,11 @@ class Workspace:
                     require(snapshot == old_snapshot, "Recovery inventory changed for " + name)
                 inventory.append(snapshot)
                 items.append(item or dict(resource_id=recovery_id, status="pending"))
+        if closeout and not deferred:
+            if previous:
+                self.archive_cleanup_inventory(previous)
+            inventory.append(self.inspect_workspace_purge(items))
+            items.append(dict(resource_id=PURGE_ID, status="pending"))
         if not inventory:
             require(all(item["status"] != "removing" for _, item in unfinished.values()),
                     "Resume partially removed resources before deferring cleanup")
@@ -1281,7 +1303,8 @@ class Workspace:
         if previous:
             if unfinished:
                 require(token != previous["inventory_sha256"], "Resume unchanged cleanup with its existing approval")
-            self.archive_cleanup_inventory(previous)
+            if not closeout or deferred:
+                self.archive_cleanup_inventory(previous)
         self.state["cleanup"] = dict(inventory=inventory, inventory_sha256=token, items=items)
         if self.current_folder():
             self.state["cleanup_deferred"] = deferred
@@ -1545,7 +1568,7 @@ class Workspace:
         finally:
             os.close(descriptor)
 
-    def remove_windows_output(self, target, expected):
+    def remove_windows_output(self, target, expected, root=None):
         directory = expected["kind"] == "directory"
         # Pin the checked entry itself and deny competing write/delete opens.
         # FileDispositionInfo removes that handle's object, not a new path occupant.
@@ -1561,7 +1584,9 @@ class Workspace:
             raise
         try:
             info = os.fstat(descriptor)
-            require(self.cleanup_path(target) == target and self.matches_output_entry(info, expected, handle=True),
+            safe_path = (self.cleanup_path(target) == target if root is None else
+                         target.is_relative_to(root) and target.resolve() == target)
+            require(safe_path and self.matches_output_entry(info, expected, handle=True),
                     "Build output entry changed before removal")
             verify_no_named_streams(target, is_directory=directory)
             if not directory:
@@ -1790,7 +1815,214 @@ class Workspace:
                 "Feature branch changed before its deletion was journaled")
         self.remove_cleanup_branch(snapshot, item, recovery)
 
-    def cleanup_apply(self, authorized):
+    def purge_journal(self):
+        return self.path.with_name("." + self.path.name + ".purge.json")
+
+    def purge_stage(self):
+        return self.path.with_name("." + self.path.name + ".purge-workspace")
+
+    def purge_journal_update(self):
+        return self.path.with_name("." + self.path.name + ".purge-writing.json")
+
+    def purge_in_progress(self):
+        return any(os.path.lexists(path) for path in (self.purge_journal(), self.purge_journal_update()))
+
+    def purge_directory_identity(self, path):
+        info = path.lstat()
+        require(path.resolve() == path and stat.S_ISDIR(info.st_mode) and info.st_ino and
+                not getattr(info, "st_file_attributes", 0) & 0x400 and not os.path.ismount(path),
+                f"Unsafe purge directory: {path}")
+        verify_no_named_streams(path, is_directory=True)
+        return [info.st_dev, info.st_ino, info.st_mode]
+
+    def inspect_workspace_purge(self, items):
+        state = self.state
+        workspace_destination(Path(state["repo"]), state["feature_id"], self.path, closeout=True)
+        root = self.purge_directory_identity(self.path)
+        resources = {name: {key: resource[key] for key in ("kind", "path", "branch", "docker_id")
+                            if key in resource} for name, resource in state["resources"].items()}
+        excluded = {self.path / name for name in PURGE_MUTABLE}
+        for resource in state["resources"].values():
+            if resource["kind"] in ("worktree", "directory") and resource["status"] != "removed":
+                excluded.add(self.cleanup_path(resource["path"]))
+        for item in items:
+            if item.get("output_quarantine"):
+                quarantine = self.output_quarantine_path(item, missing_ok=True)
+                if quarantine is not None:
+                    excluded.add(quarantine)
+        roots = list(self.path.iterdir())
+        for path in roots:
+            require(path in excluded or path.name in PURGE_ROOTS,
+                    f"Unexpected workspace path; reconcile before purge: {path}")
+        return dict(resource_id=PURGE_ID, kind="workspace_purge", path=str(self.path), identity=root,
+                    entries=self.output_entries(self.path, roots, excluded),
+                    mutable=sorted(PURGE_MUTABLE), journal=str(self.purge_journal()),
+                    journal_update=str(self.purge_journal_update()), stage=str(self.purge_stage()),
+                    resources=resources, feature_id=state["feature_id"], checkout=checkout_identity(state["repo"]),
+                    merge=state["merge"], pr_url=state["pr"]["url"])
+
+    def verify_workspace_purge(self, snapshot, items):
+        found = self.inspect_workspace_purge(items)
+        if found != snapshot:
+            changed = sorted(name for name in found["entries"].keys() | snapshot["entries"].keys()
+                             if found["entries"].get(name) != snapshot["entries"].get(name))
+            raise ValueError("Workspace purge inventory changed; create a new approved plan" +
+                             (": " + ", ".join(changed) if changed else ""))
+
+    def approved_workspace_purge(self, authorized, inventory):
+        self.only("orchestrator")
+        approval(authorized)
+        require(isinstance(inventory, list) and
+                authorized.get("inventory_sha256") == self.inventory_digest(inventory),
+                "Exact approved purge inventory required")
+        snapshots = [entry for entry in inventory if entry["kind"] == "workspace_purge"]
+        require(len(snapshots) == 1, "Approved inventory does not include a workspace purge")
+        snapshot, = snapshots
+        require(snapshot["path"] == str(self.path) and snapshot["journal"] == str(self.purge_journal()) and
+                snapshot["stage"] == str(self.purge_stage()) and
+                snapshot["journal_update"] == str(self.purge_journal_update()) and
+                snapshot["feature_id"] == authorized.get("feature_id") and self.path.resolve() == self.path,
+                "Purge inventory does not match the selected workspace")
+        repo = snapshot["checkout"]["path"]
+        require(checkout_identity(repo) == snapshot["checkout"], "Purge repository identity changed")
+        workspace_destination(Path(repo), snapshot["feature_id"], self.path, closeout=True)
+        return snapshot
+
+    def verify_purge_resources_gone(self, snapshot):
+        self.state = dict(repo=snapshot["checkout"]["path"], feature_id=snapshot["feature_id"],
+                          merge=snapshot["merge"], integration=None)
+        self.verify_closeout_merge()
+        require(not self.feature_recovery_refs(), "Feature recovery refs remain")
+        for resource in snapshot["resources"].values():
+            self.verify_removed_resource(resource)
+        listing = git(self.state["repo"], "worktree", "list", "--porcelain", "-z")
+        for record in listing.split("\0\0"):
+            if record.startswith("worktree "):
+                path = Path(record.split("\0", 1)[0][9:]).resolve()
+                require(all(not (path.is_relative_to(root) or root.is_relative_to(path))
+                            for root in (self.path, self.purge_stage())),
+                        f"Git worktree overlaps a purge path: {path}")
+
+    def start_workspace_purge(self, authorized, result, lease):
+        plan = self.state["cleanup"]
+        inventory = plan["inventory"]
+        snapshot = self.approved_workspace_purge(authorized, inventory)
+        self.verify_workspace_purge(snapshot, plan["items"])
+        require(not self.purge_in_progress() and not os.path.lexists(self.purge_stage()),
+                "A purge staging path or journal already exists; inspect before retrying")
+        mutable = self.output_entries(self.path, [self.path / name for name in PURGE_MUTABLE])
+        require(set(mutable) == PURGE_MUTABLE and all(entry["kind"] == "file" for entry in mutable.values()),
+                "Workflow state or lock is missing or unsafe")
+        self.verify_purge_resources_gone(snapshot)
+        journal = dict(inventory=inventory, authorized=authorized, mutable=mutable, staged=False, result=result)
+        self.write_purge_journal(journal)
+        self.stage_workspace(snapshot, journal, lease)
+        result.update(self.finish_workspace_purge(snapshot, journal))
+
+    def stage_workspace(self, snapshot, journal, lease):
+        stage = self.purge_stage()
+        require(not os.path.lexists(stage) and not journal["staged"], "Purge stage already in use")
+        require(self.purge_directory_identity(self.path) == snapshot["identity"] and
+                self.output_entries(self.path, self.path.iterdir()) ==
+                dict(snapshot["entries"], **journal["mutable"]), "Workspace changed before staging")
+        # The workspace lock moves with the original directory. Once staged,
+        # only the journaled purge may remove it.
+        try:
+            self.path.rename(stage)
+        finally:
+            lease["moved"] = os.path.lexists(stage) and not os.path.lexists(self.path / ".workflow.lock")
+
+    def finish_workspace_purge(self, snapshot, journal):
+        stage = self.purge_stage()
+        require(not os.path.lexists(self.path), "Workspace still present after staging")
+        self.verify_purge_resources_gone(snapshot)
+        if os.path.lexists(stage):
+            require(self.purge_directory_identity(stage) == snapshot["identity"], "Staged workspace identity changed")
+            expected = dict(snapshot["entries"], **journal["mutable"])
+            found = self.output_entries(stage, stage.iterdir())
+            require(all(expected.get(name) == entry for name, entry in found.items()) and
+                    (journal["staged"] or found == expected),
+                    f"Staged workspace contents changed; retained at {stage}")
+            if not journal["staged"]:
+                journal["staged"] = True  # Persist intent for every approved entry before deleting any.
+                self.write_purge_journal(journal)
+            for name in sorted(found, key=lambda relative: (-len(Path(relative).parts), relative)):
+                target = stage / name
+                require(target.resolve() == target and target.is_relative_to(stage),
+                        f"Unsafe staged workspace path: {target}")
+                self.verify_output_entry(stage, target, found[name], {"entries": expected})
+                if os.name == "nt":
+                    self.remove_windows_output(target, found[name], root=stage)
+                elif found[name]["kind"] == "directory":
+                    target.rmdir()
+                else:
+                    target.unlink()
+            require(self.purge_directory_identity(stage) == snapshot["identity"], "Staged workspace identity changed")
+            stage.rmdir()
+        else:
+            require(journal["staged"], "The workspace and staging directory disappeared before purge started")
+        self.verify_purge_resources_gone(snapshot)
+        require(not any(os.path.lexists(path) for path in (self.path, stage)), "A workspace purge path reappeared")
+        require(not os.path.lexists(self.purge_journal_update()), "A purge journal update is pending")
+        self.read_purge_journal(self.purge_journal(), expected=journal)
+        self.purge_journal().unlink()
+        require(not self.purge_in_progress(), "A purge journal path reappeared")
+        return self.closed_purge_result(snapshot, journal["authorized"], journal["result"])
+
+    def write_purge_journal(self, journal):
+        update = self.purge_journal_update()
+        with update.open("x", encoding="utf-8", newline="\n") as stream:
+            json.dump(journal, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        update.replace(self.purge_journal())
+
+    def read_purge_journal(self, path, expected=None):
+        found = self.output_entries(path.parent, [path])
+        require(found.get(path.name, {}).get("kind") == "file", "Unsafe or missing workspace purge journal")
+        try:
+            journal = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeError) as error:
+            raise ValueError(f"Incomplete workspace purge journal; reconcile {path}") from error
+        require(expected is None or journal == expected, "Workspace purge journal changed")
+        return journal
+
+    def resume_workspace_purge(self, authorized, inventory=None):
+        self.only("orchestrator")
+        update = self.purge_journal_update()
+        pending_update = os.path.lexists(update)
+        if not self.purge_in_progress():
+            snapshot = self.approved_workspace_purge(authorized, inventory)
+            self.verify_purge_resources_gone(snapshot)
+            require(not self.purge_in_progress() and not any(os.path.lexists(path) for path in
+                        (self.path, self.purge_stage())), "Workspace purge paths still present")
+            return self.closed_purge_result(snapshot, authorized)
+        journal = self.read_purge_journal(update if pending_update else self.purge_journal())
+        require(authorized == journal["authorized"] and (inventory is None or inventory == journal["inventory"]),
+                "Resume with the exact recorded purge approval")
+        snapshot = self.approved_workspace_purge(authorized, journal["inventory"])
+        if pending_update:
+            update.replace(self.purge_journal())
+        if os.path.lexists(self.path):
+            require(not journal["staged"], "Original workspace reappeared; preserve its contents")
+            # A failed move releases the original lock. A killed process leaves
+            # its lock for standard owner reconciliation before resuming.
+            # Reacquisition creates a new lock with a different fingerprint.
+            with workspace_lock(self.path, self.actor, self.role) as lease:
+                lock = self.path / ".workflow.lock"
+                journal["mutable"][lock.name] = self.output_entries(self.path, [lock])[lock.name]
+                self.verify_purge_resources_gone(snapshot)
+                self.write_purge_journal(journal)
+                self.stage_workspace(snapshot, journal, lease)
+        return self.finish_workspace_purge(snapshot, journal)
+
+    @staticmethod
+    def closed_purge_result(snapshot, authorized, result=None):
+        return dict(result or {}, lifecycle="closed", workspace_purged=snapshot["path"],
+                    pr_url=snapshot["pr_url"], merge_commit=snapshot["merge"]["commit"],
+                    inventory_sha256=authorized["inventory_sha256"], preserved=["original checkout"])
+
+    def cleanup_apply(self, authorized, inventory=None):
         self.only("orchestrator")
         approval(authorized)
         plan = self.state["cleanup"]
@@ -1799,17 +2031,25 @@ class Workspace:
                 self.inventory_digest(plan["inventory"]), "Exact inventory approval required")
         require([snapshot["resource_id"] for snapshot in plan["inventory"]] ==
                 [item["resource_id"] for item in plan["items"]], "Cleanup journal does not match inventory")
+        require(inventory is None or inventory == plan["inventory"], "Supplied inventory differs from approved plan")
+        purge = next((entry for entry in plan["inventory"] if entry["kind"] == "workspace_purge"), None)
         recovery_items = [(snapshot, item) for snapshot, item in zip(plan["inventory"], plan["items"])
                           if snapshot["kind"] == "recovery_ref"]
-        if recovery_items:
+        if recovery_items or purge:
             self.verify_closeout_merge()
+        if purge:
+            require(not os.path.lexists(self.purge_stage()), "Workspace purge staging path already exists")
+            self.verify_workspace_purge(purge, plan["items"])
         self.state["cleanup_authorization"] = authorized
-        atomic_json(self.path / "checkpoints" / ("cleanup-" + str(self.state["generation"]) + ".json"),
-                    dict(plan=plan, authorized=authorized, actor=self.actor))
+        if purge:
+            atomic_json(self.path / "state.json", self.state)
+        else:
+            atomic_json(self.path / "checkpoints" / ("cleanup-" + str(self.state["generation"]) + ".json"),
+                        dict(plan=plan, authorized=authorized, actor=self.actor))
         if self.state["merge"]:
             self.state["lifecycle"] = "cleanup_pending"
         for snapshot, item in zip(plan["inventory"], plan["items"]):
-            if item["status"] == "removed" or snapshot["kind"] == "recovery_ref":
+            if item["status"] == "removed" or snapshot["kind"] in ("recovery_ref", "workspace_purge"):
                 continue
             try:
                 resource = self.state["resources"][item["resource_id"]]
@@ -1843,8 +2083,14 @@ class Workspace:
                 item["error"] = str(error)
                 atomic_json(self.path / "state.json", self.state)
         if recovery_items:
+            if purge:
+                self.verify_workspace_purge(purge, plan["items"])
             self.retire_recovery_refs(recovery_items)
-        return self.cleanup_status()
+        result = self.cleanup_status()
+        if purge and not any(result[key] for key in ("blocked", "retained", "recovery_refs",
+                                                    "unregistered_recovery_refs", "deferred")):
+            self.purge_request = (authorized, result)
+        return result
 
     def verify_removed_resource(self, resource):
         if resource["kind"] in ("worktree", "directory"):
@@ -1904,7 +2150,8 @@ class Workspace:
         resources = self.state["resources"]
         removed = [name for name, resource in resources.items() if resource["status"] == "removed"]
         blocked = [dict(item, recovery_ref=snapshot["ref"]) if snapshot["kind"] == "recovery_ref" else dict(item)
-                   for snapshot, item in zip(plan.get("inventory", []), plan["items"]) if item["status"] != "removed"]
+                   for snapshot, item in zip(plan.get("inventory", []), plan["items"])
+                   if item["status"] != "removed" and snapshot["kind"] != "workspace_purge"]
         retiring = {snapshot["worktree_id"] for snapshot, item in zip(plan.get("inventory", []), plan["items"])
                     if snapshot["kind"] == "recovery_ref" and item["status"] == "removing"}
         recovery_refs, retired_recovery_refs = [], []
@@ -1944,11 +2191,10 @@ class Workspace:
             registered = {self.recovery_ref(name) for name, resource in resources.items()
                           if resource["kind"] in RECOVERABLE_KINDS}
             unregistered_recovery_refs = sorted(self.feature_recovery_refs() - registered)
-            if not (blocked or retained or recovery_refs or unregistered_recovery_refs):
-                self.state["lifecycle"] = "closed"
-            elif self.state["lifecycle"] == "closed":
-                self.state["lifecycle"] = "cleanup_pending"
-        return dict(lifecycle=self.state["lifecycle"], removed=removed, retained=retained, blocked=blocked,
+        lifecycle = self.state["lifecycle"]
+        if lifecycle == "closed":
+            lifecycle = "cleanup_pending"  # Legacy closeout retained its workspace.
+        return dict(lifecycle=lifecycle, removed=removed, retained=retained, blocked=blocked,
                     resources=resources, recovery_refs=recovery_refs, retired_recovery_refs=retired_recovery_refs,
                     unregistered_recovery_refs=unregistered_recovery_refs,
                     pr_url=(self.state["pr"] or {}).get("url"),
@@ -1963,13 +2209,14 @@ def main():
                         "integrate", "recover", "revise", "gate", "pr-ready", "record-pr", "register-resource",
                         "finish-worktree-attempt", "record-build-output", "cleanup-plan", "cleanup-apply",
                         "cleanup-status"])
-    parser.add_argument("--request", required=True, help="UTF-8 JSON object of operation arguments")
+    parser.add_argument("--request", required=True, help="UTF-8 JSON file of arguments, or - for stdin")
     parser.add_argument("--workspace", help="Absolute external feature workspace (except init)")
     parser.add_argument("--actor", default="", help="Unique session/agent identity")
     parser.add_argument("--role", default="", help="planner or orchestrator; role is cooperative, not authentication")
     args = parser.parse_args()
     try:
-        request = json.loads(Path(args.request).read_text(encoding="utf-8-sig"))
+        request = json.loads(sys.stdin.buffer.read().decode("utf-8-sig")) if args.request == "-" else json.loads(
+            Path(args.request).read_text(encoding="utf-8-sig"))
         if args.operation == "init":
             require(args.workspace is None, "Init derives its workspace; omit --workspace")
             require(args.role == "planner", "Initialization requires planner")
@@ -1982,8 +2229,13 @@ def main():
             result = recover_initialization(Path(args.workspace).resolve(), args.actor)
         else:
             require(args.workspace and Path(args.workspace).is_absolute(), "Absolute workspace required")
-            with Workspace(args.workspace, args.actor, args.role).transaction() as workspace:
-                result = getattr(workspace, args.operation.replace("-", "_"))(**request)
+            workspace = Workspace(args.workspace, args.actor, args.role)
+            if args.operation == "cleanup-apply" and (
+                    workspace.purge_in_progress() or not os.path.lexists(workspace.path)):
+                result = workspace.resume_workspace_purge(**request)
+            else:
+                with workspace.transaction():
+                    result = getattr(workspace, args.operation.replace("-", "_"))(**request)
         print(json.dumps(result if result is not None else {"ok": True}, indent=2))
         return 0
     except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
