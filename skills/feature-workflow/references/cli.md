@@ -2,7 +2,7 @@
 
 Requires Python 3.10+ and Git. No service credentials, third-party modules, automatic installation, or background process. CLI role/actor fields are assertions by cooperating agents, not authentication. Never run untrusted test commands; confirm they come from repository instructions and the scoped plan.
 
-Each invocation takes one operation, `--request` pointing to a UTF-8 JSON object, `--actor` containing the unique agent/session ID, and `--role` containing planner or orchestrator. Operations other than init also require `--workspace` as an absolute path. All operation arguments come from the JSON object; unknown arguments fail. CLI success returns JSON and exit 0; failure returns a message on stderr and exit 1. A failure can leave an intentional checkpoint or reserved destination; inspect before retrying. Never simply delete it and restart.
+Each invocation takes one operation, `--request` pointing to a UTF-8 JSON object or `-` to read it from stdin, `--actor` containing the unique agent/session ID, and `--role` containing planner or orchestrator. Operations other than init also require `--workspace` as an absolute path. All operation arguments come from the JSON object; unknown arguments fail. CLI success returns JSON and exit 0; failure returns a message on stderr and exit 1. A failure can leave an intentional checkpoint or reserved destination; inspect before retrying. Never simply delete it and restart.
 
 ## Initialize
 
@@ -28,9 +28,9 @@ The helper derives and validates the new path using the primary checkout and the
 | record-pr | orchestrator | url, head, base, evidence; optional merge_commit after inspecting merged PR service evidence |
 | finish-worktree-attempt | orchestrator | resource_id, report (full attempt report object) |
 | record-build-output | orchestrator | resource_id, directories (worktree-relative output roots), command (trusted synchronous argument array) |
-| cleanup-plan | orchestrator | Supply resource_ids for incremental cleanup or closeout: true after verified merge for eligible remaining resources and recovery refs. Current folder can pass switch_to as an exact local branch name. Deferred feature branches and ineligible integration worktrees are reported in deferred; inventory_sha256 is null when nothing can be approved. Optional replaces_inventory_sha256 identifies the exact unfinished inventory to archive and replace. Returns the inventory and digest for approval. |
-| cleanup-apply | orchestrator | authorized: human, evidence, date, feature_id, inventory_sha256 |
-| cleanup-status | orchestrator | no fields. Reports resource disposition, remaining, retired and unregistered recovery refs, PR URL, merge commit, inventory digest, preserved evidence, deferred feature branch reasons, and lifecycle. |
+| cleanup-plan | orchestrator | Supply resource_ids for incremental cleanup or closeout: true after verified merge for eligible remaining resources, recovery refs, and workspace purge. Current folder can pass switch_to as an exact local branch name. Deferred feature branches and ineligible integration worktrees are reported in deferred; inventory_sha256 is null when nothing can be approved. Optional replaces_inventory_sha256 identifies the exact unfinished inventory to archive and replace. Returns the inventory and digest for approval. |
+| cleanup-apply | orchestrator | authorized: human, evidence, date, feature_id, inventory_sha256. Optional inventory is the exact inventory array returned by cleanup-plan. Supply it to verify a lost closeout response after the workspace and purge journal are gone. A successful purge returns lifecycle closed and workspace_purged. |
+| cleanup-status | orchestrator | no fields. Reports resource disposition, remaining, retired and unregistered recovery refs, PR URL, merge commit, inventory digest, preserved evidence, deferred feature branch reasons, and lifecycle while the workspace is intact and purge has yet to start. |
 
 Approval object: `human`, `evidence` (session/message reference), `date` (ISO date). The helper binds approval to the copied spec revision and SHA256. The agent must actually obtain and inspect human approval; fabricated fields do not authorize anything. Initial approval covers ticket and specification. No decision questions about inspectable repository facts.
 
