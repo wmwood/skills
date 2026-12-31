@@ -1,6 +1,6 @@
 # Shared frontier interview procedure
 
-Ticket Writer and Feature Planner must use this procedure when interviewing unresolved scope. Build complete shared understanding by exposing hidden assumptions before seeking approval. The calling skill retains its own authority, artifact, approval and handoff boundaries. No mode switch is required; use an available question tool or ordinary conversation.
+Ticket Writer and Feature Planner must use this procedure when interviewing unresolved scope. Build complete shared understanding by exposing hidden assumptions before seeking approval. The calling skill retains its own authority, artifact, approval and handoff boundaries. No mode switch is required.
 
 ## Model the design tree
 
@@ -35,7 +35,13 @@ For every decision question:
 - Put the recommended option first, label it `(Recommended)`, and explain its tradeoff concisely.
 - Preserve a free-form answer path, through the tool or an ordinary reply, so the human can choose another approach.
 
-Use an available question tool that supports the needed exchange; ordinary conversation is a valid fallback. Wait for answers before dependent work. Unanswered questions, elapsed time and suggested defaults never settle a decision or supply approval. Avoid repeating settled questions.
+## Wait for answers and scope approval
+
+Apply these rules to each round and to approval of the exact draft. Keep one request outstanding at a time. Retain its numbered questions, options and tradeoffs until resolved. Wait for answers before dependent work.
+
+- If the tool waits for a reply, inspect the returned answers. If it only confirms delivery (as with Codex's `request_user_input_async`), the card is still pending. **Do not end the turn, send a final status or open another card while waiting.** Finish any independent investigation, then use an input-aware wait such as `clock.sleep` when available. If the wait expires without a reply, wait again. There is no answer deadline.
+- If the session cannot wait for card input, ask directly in a normal chat reply from the start. If a card is lost or the session must pause, put the full outstanding questions and choices or the exact approval request in the chat reply so the human can answer there. Resume from those questions after an interruption.
+- Accept replies in chat or through the card. Apply only explicit answers, preserve question numbers and recompute which decisions still matter. On a partial reply, keep the remaining relevant questions pending. Silence, unsubmitted defaults and unrelated messages never resolve a decision or approve scope. Honor a request to pause, change direction or stop.
 
 ## Complete the interview and confirm scope
 
