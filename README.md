@@ -19,21 +19,24 @@ A working MVP for agent-driven feature development. Agents investigate technical
 
 ## Start here
 
-Use the same ten sibling skills in Codex and Claude Code. Follow the [installation guide](docs/installation.md) to install them together so their shared resources resolve. See the [shared contracts](skills/feature-workflow/references/contracts.md) and [platform limitations](docs/limitations.md).
+Use the same ten sibling skills in Codex, Claude Code and OpenCode. Follow the [installation guide](docs/installation.md) to keep shared resources together. [OpenCode](docs/installation.md#opencode) can reuse a complete Codex or Claude Code installation. Check the V1 permission setting for manual updates even if you reuse an installation.
 
 For a new project, open an empty standalone folder or empty Git repository with the skills installed outside it.
 
 - **Codex** — `$repository-initializer in greenfield mode in this folder.`
 - **Claude Code** — `/repository-initializer in greenfield mode in this folder.`
+- **OpenCode** — `Use the skill tool to load repository-initializer in greenfield mode in this folder.`
 
 Initializer prepares Git metadata and an empty first commit as needed. It proposes `AGENTS.md` and `GLOSSARY.md` on an isolated branch. Use the reviewed commit for planning. Application scaffolding can be the first feature.
 
-| Action | Codex | Claude Code |
-| --- | --- | --- |
-| Prepare an existing project with a committed baseline | `$repository-initializer` | `/repository-initializer` |
-| Plan against the reviewed baseline | `$feature-planner` | `/feature-planner` |
-| Execute an approved plan | `$feature-orchestrator` | `/feature-orchestrator` |
-| Reconcile compatibility after replacing the library | `$library-update` | `/library-update` |
+| Action | Codex | Claude Code | OpenCode V2 |
+| --- | --- | --- | --- |
+| Prepare an existing project with a committed baseline | `$repository-initializer` | `/repository-initializer` | `@repository-initializer` |
+| Plan against the reviewed baseline | `$feature-planner` | `/feature-planner` | `@feature-planner` |
+| Execute an approved plan | `$feature-orchestrator` | `/feature-orchestrator` | `@feature-orchestrator` |
+| Reconcile compatibility after replacing the library | `$library-update` | `/library-update` | `@library-update` |
+
+In OpenCode V1, ask by name, for example `Use the skill tool to load feature-planner and plan this request against the reviewed commit.` See the [shared contracts](skills/feature-workflow/references/contracts.md) and [platform limitations](docs/limitations.md).
 
 Planner accepts an unstructured request or an approved ticket. Ticket Writer is optional. Humans approve the exact scope and authorize execution separately. Orchestrator assigns implementers, reviewers, the validator and the quality auditor. Those roles require an Orchestrator assignment. Invoke Library Update explicitly after a manual replacement.
 
@@ -69,4 +72,4 @@ See [representative scenarios](docs/scenarios.md) and the [verification results]
 
 ## Maintain
 
-Store skills in `skills/<skill-name>/SKILL.md`. Start from [the template](templates/SKILL.md.template), replace starter content, and link resources relatively. Keep activation, inputs, authority, procedure, outputs/completion and failure/recovery explicit. Preserve owner rules in [AGENTS.md](AGENTS.md). Keep installation-specific details in documentation.
+Store skills in `skills/<skill-name>/SKILL.md`. Match the folder and frontmatter name using 1–63 lowercase letters or digits with single hyphens between groups. Keep the one-line description within 1–1024 characters. Start from [the template](templates/SKILL.md.template), replace starter content, and link resources relatively. Keep activation, inputs, authority, procedure, outputs/completion and failure/recovery explicit. Preserve owner rules in [AGENTS.md](AGENTS.md). Keep installation-specific details in documentation.
