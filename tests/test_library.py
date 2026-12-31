@@ -70,7 +70,34 @@ class LibraryTests(unittest.TestCase):
             install(fixture, destination)
         self.assertFalse(destination.exists())
 
-    def test_library_update_requires_both_platform_policies(self):
+    def test_portable_skill_names_and_descriptions(self):
+        fixture = self.directory / 'portable skills'
+        shutil.copytree(ROOT / 'skills', fixture / 'skills', ignore=shutil.ignore_patterns('__pycache__'))
+        template = (fixture / 'skills' / 'ticket-writer' / 'SKILL.md').read_text(encoding='utf-8')
+        body = template.split('---', 2)[2]
+        for name, length, error in (
+            ('a-2', 1024, None),
+            ('a' * 63, 1, None),
+            ('a' * 64, 1, 'invalid or mismatched name'),
+            ('-leading', 1, 'invalid or mismatched name'),
+            ('trailing-', 1, 'invalid or mismatched name'),
+            ('double--dash', 1, 'invalid or mismatched name'),
+            ('empty', 0, 'missing description'),
+            ('too-long', 1025, 'description exceeds 1024 characters'),
+        ):
+            with self.subTest(name=name, length=length):
+                path = fixture / 'skills' / name / 'SKILL.md'
+                path.parent.mkdir()
+                path.write_text(f'---\nname: {name}\ndescription: {"x" * length}\n---{body}', encoding='utf-8')
+                self.assertEqual([f'{path}: {error}'] if error else [], validate(fixture))
+                path.unlink()
+
+        lowercase = fixture / 'skills' / 'extra' / 'skill.md'
+        lowercase.parent.mkdir()
+        lowercase.write_text(template.replace('name: ticket-writer', 'name: extra'), encoding='utf-8')
+        self.assertTrue(any('exact filename' in error for error in validate(fixture)))
+
+    def test_library_update_requires_explicit_invocation(self):
         fixture = self.directory / 'invocation metadata'
         shutil.copytree(ROOT / 'skills', fixture / 'skills', ignore=shutil.ignore_patterns('__pycache__'))
         skill = fixture / 'skills' / 'library-update' / 'SKILL.md'
@@ -92,6 +119,13 @@ class LibraryTests(unittest.TestCase):
             ('Claude key commented', '# ' + claude_key, '', valid_policy, ['Claude']),
             ('Claude key nested', 'unrelated:\n  ' + claude_key, '', valid_policy, ['Claude']),
             ('Claude key in an example', '', '\n' + claude_key + '\n', valid_policy, ['Claude']),
+            ('OpenCode override', claude_key + '\nmetadata:\n  opencode/autoinvoke: true', '',
+             valid_policy, ['OpenCode']),
+            ('OpenCode inline override', claude_key + '\nmetadata: {"opencode/autoinvoke": true}', '',
+             valid_policy, ['OpenCode']),
+            ('OpenCode example in body', claude_key, '\nmetadata:\n  opencode/autoinvoke: true\n',
+             valid_policy, []),
+            ('OpenCode comment', claude_key + '\n# opencode/autoinvoke: true', '', valid_policy, []),
             ('Codex file missing', claude_key, '', None, ['Codex']),
             ('Codex policy missing', claude_key, '', 'interface: {}\n', ['Codex']),
             ('Codex boolean reversed', claude_key, '', valid_policy.replace('false', 'true'), ['Codex']),
@@ -110,6 +144,7 @@ class LibraryTests(unittest.TestCase):
         )
         diagnostics = {
             'Claude': 'library-update SKILL.md frontmatter requires disable-model-invocation: true',
+            'OpenCode': 'library-update must omit the opencode/autoinvoke override',
             'Codex': 'library-update agents/openai.yaml requires policy.allow_implicit_invocation: false',
         }
         for label, frontmatter_value, body_suffix, policy_data, rejected in cases:

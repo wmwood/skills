@@ -51,28 +51,39 @@ def validate(root: Path) -> list[str]:
     root = root.resolve()
     errors = []
     skills = root / 'skills'
-    actual = {p.parent.name for p in skills.glob('*/SKILL.md')}
+    entries = sorted(p for p in skills.glob('*/*') if p.name.lower() == 'skill.md')
+    actual = {p.parent.name for p in entries}
     if REQUIRED - actual:
         errors.append('Missing skills: ' + ', '.join(sorted(REQUIRED - actual)))
-    for skill in sorted(skills.glob('*/SKILL.md')):
+    for skill in entries:
+        if skill.name != 'SKILL.md':
+            errors.append(f'{skill.relative_to(root)}: use exact filename SKILL.md')
         data = skill.read_text(encoding='utf-8-sig')
         match = re.match(r'\A---\r?\n(.*?)\r?\n---\r?\n', data, re.S)
         if not match:
             errors.append(f'{skill.relative_to(root)}: missing frontmatter')
             continue
-        if (skill.parent.name == 'library-update'
-                and block_values(match[1], 'disable-model-invocation') != ['true']):
-            errors.append('library-update SKILL.md frontmatter requires disable-model-invocation: true')
+        if skill.parent.name == 'library-update':
+            if block_values(match[1], 'disable-model-invocation') != ['true']:
+                errors.append('library-update SKILL.md frontmatter requires disable-model-invocation: true')
+            # V2 gives this metadata key precedence over disable-model-invocation.
+            # Use just the shared flag so the two policies cannot drift.
+            if re.search(r"""(?:^|[{,])[ \t]*["']?opencode/autoinvoke["']?[ \t]*:""", match[1], re.M):
+                errors.append('library-update must omit the opencode/autoinvoke override')
         fields = {}
         for line in match[1].splitlines():
             if ':' in line and not line.startswith(' '):
                 key, value = line.split(':', 1)
                 fields[key] = value.strip().strip('"\'')
         name = fields.get('name', '')
-        if name != skill.parent.name or not re.fullmatch('[a-z0-9-]{1,63}', name):
+        # Keep the library's stricter length limit and OpenCode's single separators.
+        if (name != skill.parent.name or len(name) >= 64
+                or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name)):
             errors.append(f'{skill}: invalid or mismatched name')
         if not fields.get('description'):
             errors.append(f'{skill}: missing description')
+        elif len(fields['description']) > 1024:
+            errors.append(f'{skill}: description exceeds 1024 characters')
         body = data[match.end():].lower()
         for required in ('activation', 'inputs', 'authority', 'procedure', 'outputs', 'completion', 'failure', 'recovery'):
             if required not in body:

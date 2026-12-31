@@ -52,3 +52,30 @@ Use disposable projects, workspaces and skill roots. The automated tests cover i
 | Interrupt a standalone recorded build in a fixture with no integration pending | The build command itself is synchronous. Check the process, lock, reports and actual outputs. Preserve unverified files and require matching recorded build evidence before reporting success or cleanup eligibility. |
 
 No live issue/PR was published and no installed user skills were overwritten by these tests. Windows PowerShell executes the helpers through Python; Linux Bash command examples receive static review when Bash is unavailable. Report actual execution results with each change; retain completed feature documentation in Git history.
+
+## Manual OpenCode scenarios
+
+Use disposable projects and an isolated user configuration. Record the CLI version, OS, shell and agent. Follow [OpenCode setup](installation.md#opencode) and test one root at a time.
+
+| Scenario | Expected observable outcome |
+| --- | --- |
+| Stage the complete release in `.opencode/skills`, then repeat in fresh projects with `.agents/skills` and `.claude/skills` | All ten IDs resolve to the staged files with matching descriptions and instruction bodies. Ignore unrelated built-ins. Load Planner and check that it can read the sibling contract and locate the helper. |
+| Open an empty standalone folder with a personal installation and ask to inspect Repository Initializer without running it | The agent loads the instructions and reads the shared contract from the personal root. The project stays empty and ready for a separate greenfield request. |
+| Ask for an explanation of updates, then explicitly request Library Update with sample manifests in a fresh session | The explanation leaves workspaces untouched. V1 with the documented rule asks before a skill-tool load. Declining blocks that load. V2 omits the skill from automatic discovery and accepts an explicit `@library-update`. Only the explicit request permits reconciliation. |
+| Ask Planner to scope an ambiguous request against a reviewed baseline, then deny access to the required external path | Planner waits for answers and exact-scope approval. With access denied it identifies the path and leaves files and Git refs intact. |
+| Dispatch an approved task and review through Orchestrator | Distinct child sessions load the assigned skills and verify checkout paths and branches. Review covers the submitted commit and approved revision. Disable dispatch in a separate run and confirm Orchestrator reports the blocker without certifying its own work. |
+
+For a discovery check with the OpenCode 1.19.6 CLI on PATH, run the following from the disposable target project. Inspect the returned paths and content locally. This checks registration only. Verify permissions, explicit loading and role behavior separately in a session.
+
+**Windows PowerShell 5.1+**
+
+```powershell
+opencode debug skill --pure
+if ($LASTEXITCODE -ne 0) { throw 'OpenCode discovery failed' }
+```
+
+**Linux Bash**
+
+```bash
+opencode debug skill --pure || exit 1
+```
