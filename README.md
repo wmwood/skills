@@ -35,7 +35,9 @@ Initializer prepares Git metadata and an empty first commit as needed. It propos
 | Execute an approved plan | `$feature-orchestrator` | `/feature-orchestrator` |
 | Reconcile compatibility after replacing the library | `$library-update` | `/library-update` |
 
-Planner accepts an unstructured request or an approved ticket. Ticket Writer is optional. Humans approve the exact scope and authorize execution separately. Orchestrator assigns implementers, reviewers, the validator and the quality auditor. Those roles require an Orchestrator assignment. Invoke Library Update explicitly after a manual replacement.
+Planner accepts an unstructured request or an approved ticket. Ticket Writer is optional. After scope approval and planning, Planner ends with a prompt for the specific feature. When you're ready to authorize implementation, copy and paste it into a new chat in the same repository.
+
+Orchestrator assigns implementers, reviewers, the validator and the quality auditor. Those roles require an Orchestrator assignment. Invoke Library Update explicitly after a manual replacement.
 
 Say **Use the current folder** to put the feature branch in your existing clean checkout. Tasks, independent checks and workflow records still use the external workspace. Pause concurrent Git operations in that checkout while Planner or Orchestrator switches branches or applies an integration. After merge, cleanup can switch you back with your approval while keeping your folder.
 

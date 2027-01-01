@@ -23,6 +23,17 @@ Investigate and interview to define scope, obtain human approval, then set up th
 ## Outputs and completion
 An approved exact-scope ticket and approval evidence; feature branch and selected integration checkout; approved initial consolidated specification; initialized external state; complete dependency-safe task tickets/acceptance coverage; and a prepared dispatch handoff. Report the selected checkout, starting branch and any unresolved blockers. Planning completion is neither task completion nor execution/PR authorization.
 
+### Fresh chat handoff
+When planning is complete, tell the user “When you're ready to implement, copy and paste this prompt into a new chat in the same repository.” End the reply with one concise prompt in a fenced text block. Use `$feature-orchestrator` in Codex or `/feature-orchestrator` in Claude Code. Include the actual feature ID and the quoted absolute path to the external workspace's `state.json` so the prompt works without chat history.
+
+Example for Codex with a sample workspace
+
+```text
+$feature-orchestrator Implement the approved plan for saved-searches using "C:\My Projects\shop-features\saved-searches\state.json".
+```
+
+End the planning turn without dispatch. Sending the prompt authorizes implementation only. Omit the prompt if planning is blocked or incomplete.
+
 ## Failure and recovery
 Missing scope approval keeps the draft and interview private and prevents decomposition/initialization. Reject unsafe paths, pre-existing creation targets, cycles or unexplained ownership collisions. Preserve partial artifacts and inspect actual worktrees/branches/state before retry; never delete or reset the original checkout. If execution authorization is missing, return the prepared plan without dispatch.
 
